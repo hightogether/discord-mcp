@@ -100,15 +100,16 @@ class Message:
     poll: str | None = None
     system_event: str | None = None
     # Set only when the messages of one page come from different channels.
-    channel: ServerChannel | None = None
+    channel: DirectChannel | ServerChannel | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Conversation:
     """One page of messages, in chronological order."""
 
-    # A server when the messages come from several of its channels.
-    channel: DirectChannel | ServerChannel | Server
+    # A server when the messages come from several of its channels, and None when they come
+    # from anywhere.
+    channel: DirectChannel | ServerChannel | Server | None
     messages: tuple[Message, ...]
     # True when the page moves forward in time, so the next one follows its last message.
     forward: bool
@@ -116,7 +117,7 @@ class Conversation:
     next_cursor: str | None = None
     # Why reading stopped early, or None when nothing went wrong.
     partial_reason: str | None = None
-    # Messages left out because their author is excluded in the config.
+    # Messages left out because their author, server or DM is excluded in the config.
     omitted: int = 0
 
 

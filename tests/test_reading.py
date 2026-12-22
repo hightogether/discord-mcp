@@ -118,6 +118,8 @@ class FakeDiscord:
         self.search_error: int | None = None
         self.search_extra: dict[str, Any] = {}
         self.unreturned_matches = 0
+        self.mentions: list[dict[str, Any]] = []
+        self.refused: set[int] = set()
         self.params: dict[str, Any] = {}
         self.member_error = False
         self.thread_error = False
@@ -180,6 +182,9 @@ class FakeDiscord:
             offset = self.params["offset"]
             page = self.threads[offset : offset + self.params["limit"]]
             return {"threads": page, "has_more": offset + len(page) < len(self.threads)}
+        if path == "/users/@me/mentions":
+            self.params = kwargs["params"]
+            return self._history(self.params, self.mentions)
         if path == "/users/@me/channels":
             return self.channels
         if path.endswith("/messages/search"):
@@ -189,15 +194,20 @@ class FakeDiscord:
             self.params = dict(kwargs["params"])
             return self._search(self.params)
         if path.endswith("/messages"):
-            return self._history(kwargs["params"])
+            return self._history(kwargs["params"], self.messages)
         for channel in [*self.channels, *self.server_channels, *self.threads]:
             if path == f"/channels/{channel['id']}":
+                if int(channel["id"]) in self.refused:
+                    response = SimpleNamespace(status=403, reason="x")
+                    raise discord.Forbidden(response, "x")
                 return channel
         raise AssertionError(f"Unexpected request: {path}")
 
-    def _history(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def _history(
+        self, params: dict[str, Any], messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Like Discord: newest first, and `after` returns the ones closest to it."""
-        ordered = sorted(self.messages, key=lambda item: int(item["id"]))
+        ordered = sorted(messages, key=lambda item: int(item["id"]))
         if "around" in params:
             target, side = int(params["around"]), params["limit"] // 2
             older = [item for item in ordered if int(item["id"]) < target][-side:]

@@ -10,6 +10,7 @@ import mimetypes
 import re
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -45,6 +46,8 @@ type GuildChannel = (
     discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread
 )
 type ReadableChannel = PrivateChannel | GuildChannel
+# Where a mention was written. Server channels are kept as plain data.
+type Place = PrivateChannel | ServerChannel
 
 # At DEBUG level the library logs full responses, message text included.
 logging.getLogger("discord").setLevel(logging.WARNING)
@@ -63,6 +66,7 @@ _PAGE_SIZE = 100
 MAX_MESSAGES = 500
 _SEARCH_PAGE_SIZE = 25
 MAX_SEARCH_RESULTS = 100
+MAX_MENTIONS = 100
 _MAX_SCANNED_MESSAGES = 1000
 # With the message itself, both sides fit in one page.
 MAX_AROUND = 49
@@ -174,6 +178,9 @@ class DiscordClient:
         self._channels: list[PrivateChannel] = []
         self._channels_expire = 0.0
         self._servers: dict[str, _ServerDetails] = {}
+        self._server_names: dict[str, str] = {}
+        self._places: dict[str, Place] = {}
+        self._places_expire = 0.0
 
     async def __aenter__(self) -> Self:
         return self
@@ -255,7 +262,7 @@ class DiscordClient:
                 break
             page = data["threads"]
             threads += [
-                _to_thread(thread, details.server)
+                _channel_from_data(thread, details.server)
                 for thread in page
                 if not thread.get("thread_metadata", {}).get("archived")
             ]
@@ -367,6 +374,75 @@ class DiscordClient:
             raise ClientError(
                 f"{error} The server could not be searched. Search one of its channels instead."
             ) from None
+
+    async def recent_mentions(
+        self,
+        server_id: str | None = None,
+        before: datetime | int | None = None,
+        limit: int = 25,
+        include_roles: bool = True,
+        include_everyone: bool = True,
+    ) -> Conversation:
+        """Return the newest messages of the past week that mention the owner.
+
+        They come from every server, or from one. Discord does not go further back.
+        """
+        if not 1 <= limit <= MAX_MENTIONS:
+            raise ClientError(f"The limit must be between 1 and {MAX_MENTIONS}.")
+        if server_id is not None:
+            self._check_server(server_id)
+        _, cursor = _resolve_bounds(None, before)
+        budget = self._budget()
+        await self._ensure_login(budget)
+        found: list[dict[str, Any]] = []
+        problems = []
+
+        # Ask for one mention more than needed, to know whether any remain.
+        while len(found) <= limit:
+            size = min(_PAGE_SIZE, limit + 1 - len(found))
+            # Not client.recent_mentions(), because it hides the requests it makes and
+            # whether Discord said which server each message is from.
+            send = partial(
+                self._discord.http.get_recent_mentions,
+                size,
+                before=cursor,
+                guild_id=int(server_id) if server_id else None,
+                roles=include_roles,
+                everyone=include_everyone,
+            )
+            try:
+                data: list[Any] = list(await self._request(budget, send))
+            except ClientError as error:
+                if not found:
+                    raise
+                problems.append(str(error))
+                break
+            page = [item for item in data if cursor is None or int(item["id"]) < cursor]
+            page.sort(key=lambda item: int(item["id"]), reverse=True)
+            found += page
+            if len(data) < size or not page:
+                break
+            cursor = int(page[-1]["id"])
+
+        has_more = len(found) > limit or bool(problems)
+        found = found[:limit]
+        shown, checked, problem = await self._place_mentions(found, server_id, budget)
+        if problem:
+            problems.append(problem)
+        if checked < len(found):
+            found, has_more = found[:checked], True
+        messages = [message for message in shown if message is not None]
+        messages.sort(key=lambda message: int(message.id))
+        server = Server(server_id, self._server_names.get(server_id)) if server_id else None
+        return Conversation(
+            channel=server,
+            messages=tuple(messages),
+            forward=False,
+            has_more=has_more,
+            next_cursor=found[-1]["id"] if has_more else None,
+            partial_reason=" ".join(problems) or None,
+            omitted=len(shown) - len(messages),
+        )
 
     async def get_message_context(
         self, channel_id: str, message_id: str, around: int = 10
@@ -522,7 +598,7 @@ class DiscordClient:
         else:
             server, channels = details.server, dict(details.channels)
         for id, thread in threads.items():
-            channels[id] = _to_thread(thread, server)
+            channels[id] = _channel_from_data(thread, server)
 
         allowed = self._visible(found)
         return Conversation(
@@ -593,6 +669,126 @@ class DiscordClient:
                 complete=complete,
             ),
         )
+
+    # Mentions
+
+    async def _place_mentions(
+        self, found: list[dict[str, Any]], server_id: str | None, budget: RequestBudget
+    ) -> tuple[list[Message | None], int, str | None]:
+        """Find where each mention was written, and convert those that may be shown.
+
+        Returns the messages, with None for the excluded ones, how many mentions were dealt
+        with before running out of requests, and what went wrong, if anything.
+        """
+        if time.monotonic() >= self._places_expire:
+            self._server_names, self._places = {}, {}
+            self._places_expire = time.monotonic() + _CACHE_SECONDS
+
+        # Discord may leave the server out of a message. Its channel tells which one it is.
+        servers = {item["channel_id"]: item.get("guild_id") or server_id for item in found}
+        wanted = [
+            channel_id
+            for channel_id in dict.fromkeys(
+                item["channel_id"]
+                for item in found
+                if item["author"]["id"] not in self._exclude.user_ids
+            )
+            if channel_id not in self._exclude.dm_ids
+            and servers[channel_id] not in self._exclude.server_ids
+        ]
+        problem = await self._find_places(wanted, servers, budget) if wanted else None
+
+        shown: list[Message | None] = []
+        unknown = 0
+        for index, item in enumerate(found):
+            channel_id = item["channel_id"]
+            if channel_id not in wanted or item["author"]["id"] in self._exclude.user_ids:
+                shown.append(None)
+                continue
+            place = self._places.get(channel_id)
+            if place is None and (hint := servers[channel_id]):
+                place = ServerChannel(channel_id, None, None, Server(hint, None))
+            if place is None:
+                # Without its server, the exclusions cannot be checked.
+                if problem is None:
+                    unknown += 1
+                    continue
+                if not index:
+                    raise ClientError(problem)
+                return shown, index, f"{problem} Older mentions were not looked at."
+            shown.append(self._to_mention(item, place))
+        reasons = [f"Some server or channel names are missing: {problem}"] if problem else []
+        if unknown:
+            reasons.append(
+                f"Mentions left out because their server or DM could not be identified: {unknown}."
+            )
+        return shown, len(found), " ".join(reasons) or None
+
+    async def _find_places(
+        self, wanted: list[str], servers: dict[str, str | None], budget: RequestBudget
+    ) -> str | None:
+        """Look up channels and server names with few requests, and return what stopped it.
+
+        A channel that Discord refuses to show is skipped.
+        """
+        for details in self._servers.values():
+            self._places |= {id: details.channels[id] for id in wanted if id in details.channels}
+        try:
+            if not self._server_names:
+                guilds = await self._request(budget, lambda: self._discord.http.get_guilds(False))
+                self._server_names = {str(guild["id"]): guild["name"] for guild in guilds}
+
+            # One request names every channel of a server, but not its threads.
+            missing = [id for id in wanted if id not in self._places]
+            counts = Counter(servers[id] for id in missing)
+            for server_id, count in counts.items():
+                if server_id is None or count < 2:
+                    continue
+                send = partial(self._discord.http.get_all_guild_channels, int(server_id))
+                try:
+                    channels: list[Any] = list(await self._request(budget, send))
+                except RequestRejectedError:
+                    continue
+                server = Server(server_id, None)
+                self._places |= {
+                    item["id"]: _channel_from_data(item, server)
+                    for item in channels
+                    if item["id"] in missing
+                }
+
+            for id in missing:
+                if id in self._places:
+                    continue
+                fetch = partial(self._discord.fetch_channel, int(id))
+                try:
+                    channel = await self._request(budget, fetch)
+                except RequestRejectedError:
+                    continue
+                if isinstance(channel, discord.DMChannel | discord.GroupChannel):
+                    self._places[id] = channel
+                else:
+                    self._places[id] = _to_server_channel(
+                        channel, Server(str(channel.guild.id), None)
+                    )
+        except ClientError as error:
+            return str(error)
+        return None
+
+    def _to_mention(self, data: dict[str, Any], place: Place) -> Message | None:
+        """Convert one mention, or return None if its server or DM is excluded."""
+        create = self._discord._connection.create_message
+        if isinstance(place, discord.DMChannel | discord.GroupChannel):
+            if self._is_excluded(place):
+                return None
+            message = create(channel=place, data=data)  # type: ignore[arg-type]
+            return self._to_message(message, _recipients(place), _to_direct_channel(place))
+        server_id = place.server.id
+        if server_id in self._exclude.server_ids:
+            return None
+        channel = self._discord.get_partial_messageable(int(place.id), guild_id=int(server_id))
+        message = create(channel=channel, data=data)  # type: ignore[arg-type]
+        name = place.server.name or self._server_names.get(server_id)
+        return self._to_message(message, [], replace(place, server=Server(server_id, name)))
 
     # Requests
 
@@ -788,7 +984,7 @@ class DiscordClient:
         self,
         message: discord.Message,
         people: list[discord.User],
-        origin: ServerChannel | None = None,
+        origin: DirectChannel | ServerChannel | None = None,
     ) -> Message:
         names = {user.id: user.display_name for user in people}
         names |= {user.id: user.display_name for user in message.mentions}
@@ -975,7 +1171,7 @@ def _to_server_channel(
     )
 
 
-def _to_thread(data: dict[str, Any], server: Server) -> ServerChannel:
+def _channel_from_data(data: dict[str, Any], server: Server) -> ServerChannel:
     last = data.get("last_message_id")
     return ServerChannel(
         id=data["id"],

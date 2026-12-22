@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -74,6 +75,10 @@ class FakeDiscordClient:
         self.arguments = {"server_id": server_id}
         return self.result
 
+    async def recent_mentions(self, server_id: str | None, **arguments: Any) -> Conversation:
+        self.arguments = {"server_id": server_id} | arguments
+        return self.conversation
+
     async def list_servers(self) -> list[Server]:
         return [SERVER]
 
@@ -115,6 +120,7 @@ def test_the_registered_tools_are_read_only() -> None:
         "get_message_context",
         "list_servers",
         "list_channels",
+        "recent_mentions",
     }
     assert all(tool.annotations and tool.annotations.read_only_hint for tool in tools)
 
@@ -202,6 +208,31 @@ def test_search_reports_the_filters_it_used() -> None:
 
     for bad in ({"has": "poem"}, {"mentions": "alex"}, {"attachment_extension": "a b"}):
         assert call(fake, "search_messages", channel_id=CHANNEL_ID, **bad)[0]
+
+
+def test_recent_mentions_say_what_they_cover() -> None:
+    fake = FakeDiscordClient()
+    mention = replace(MESSAGE, channel=GENERAL)
+    fake.conversation = Conversation(None, (mention,), False, True, "9", "Stopped early.")
+    is_error, text = call(fake, "recent_mentions", include_everyone=False)
+    status, block = text.split("The block below", 1)
+    assert not is_error
+    assert "Mentions shown: 1" in status and "past week" in status
+    assert "all servers, role mentions included, @everyone and @here left out" in status
+    assert "PARTIAL RESULT: Stopped early." in status and "next_cursor: 9" in status
+    assert f"in #general (channel {GENERAL.id}) of Club (server {SERVER_ID})" in block
+    assert f"https://discord.com/channels/{SERVER_ID}/{GENERAL.id}/9" in block
+
+    fake.conversation = Conversation(SERVER, (), False)
+    _, text = call(fake, "recent_mentions", server_id=SERVER_ID, include_roles=False, limit=5)
+    assert "No mentions to show." in text and f"server {SERVER_ID}, role mentions left" in text
+    assert fake.arguments == {
+        "server_id": SERVER_ID,
+        "before": None,
+        "limit": 5,
+        "include_roles": False,
+        "include_everyone": True,
+    }
 
 
 def test_server_and_channel_lists() -> None:

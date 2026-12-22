@@ -89,8 +89,11 @@ def render_transcript(
     Optionally add a link and the author's ID to each one, and mark the one with the highlighted ID.
     """
     channel = conversation.channel
-    kind = "server" if isinstance(channel, Server) else "channel"
-    title = f"# {_channel_title(channel)} ({kind} {channel.id})"
+    if channel is None:
+        title = "# Several servers"
+    else:
+        kind = "server" if isinstance(channel, Server) else "channel"
+        title = f"# {_channel_title(channel)} ({kind} {channel.id})"
     messages = conversation.messages
     if not messages:
         return title
@@ -104,14 +107,20 @@ def render_transcript(
     names = _author_names(messages)
     # When the clocks change inside the range, each line needs its own offset.
     lines = [
-        _render_message(message, names, moment, show_offset=len(offsets) > 1)
+        _render_message(
+            message,
+            names,
+            moment,
+            show_offset=len(offsets) > 1,
+            show_server=channel is None,
+        )
         for message, moment in zip(messages, times, strict=True)
     ]
     for index, message in enumerate(messages):
         if message.id == highlight:
             lines[index] = f">> {lines[index]}"
-        if links:
-            link = _link(message.channel or channel, message.id)
+        if links and (origin := message.channel or channel):
+            link = _link(origin, message.id)
             lines[index] += f"\n  {link} (author: user {message.author.id})"
     return "\n".join([title, header, "", *lines])
 
@@ -154,7 +163,11 @@ def _author_names(messages: Iterable[Message]) -> dict[str, str]:
 
 
 def _render_message(
-    message: Message, names: dict[str, str], moment: datetime, show_offset: bool
+    message: Message,
+    names: dict[str, str],
+    moment: datetime,
+    show_offset: bool,
+    show_server: bool,
 ) -> str:
     parts = []
     if message.system_event:
@@ -174,8 +187,13 @@ def _render_message(
     offset = f" {_offset(moment)}" if show_offset else ""
     body = " ".join(parts) or "[no readable content]"
     author = names[message.author.id]
-    if message.channel:
+    if isinstance(message.channel, ServerChannel):
         author += f" in {_place_name(message.channel)} (channel {message.channel.id})"
+        if show_server:
+            server = message.channel.server
+            author += f" of {_server_name(server)} (server {server.id})"
+    elif message.channel:
+        author += f" in {_channel_title(message.channel)} (channel {message.channel.id})"
     line = f"[{moment:%Y-%m-%d %H:%M}{offset}] {author} (id:{message.id}): {body}"
     if message.reply:
         line += f"\n  reply to {message.reply.message_id}: {_quote(message.reply.text)}"
