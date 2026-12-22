@@ -142,7 +142,7 @@ class Conversation:
     next_cursor: str | None = None
     # Why reading stopped early, or None when nothing went wrong.
     partial_reason: str | None = None
-    # Messages left out because their author, server or DM is excluded in the config.
+    # Messages left out because the config hides their author, server or DM.
     omitted: int = 0
 
 

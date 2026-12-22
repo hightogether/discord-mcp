@@ -12,7 +12,7 @@ from discord.http import HTTPClient, Route
 from discord.utils import time_snowflake
 
 from discord_mcp.client import AccessHaltedError, ClientError, DiscordClient
-from discord_mcp.config import Config, Exclusions, Limits
+from discord_mcp.config import Allowances, Config, Exclusions, Limits
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
 DM, GROUP = 100000000000000001, 100000000000000002
@@ -247,9 +247,10 @@ def use[T](
     action: Callable[[DiscordClient], Awaitable[T]],
     exclude: Exclusions | None = None,
     max_requests: int = 10,
+    allow: Allowances | None = None,
 ) -> T:
     async def run() -> T:
-        config = Config(exclude or Exclusions(), Limits(0, max_requests))
+        config = Config(exclude or Exclusions(), Limits(0, max_requests), allow)
         async with DiscordClient(config, lambda: "token") as client:
             return await action(client)
 

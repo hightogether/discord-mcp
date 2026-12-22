@@ -64,6 +64,8 @@ _VERIFICATION_REQUIRED = 40002
 # The library waits out shorter rate limits by itself. It accepts no value below 30.
 _MAX_RATE_LIMIT_WAIT = 30.0
 
+_EXCLUDED_CHANNEL = "This channel is excluded in the config."
+
 _CACHE_SECONDS = 60.0
 _PAGE_SIZE = 100
 MAX_MESSAGES = 500
@@ -173,6 +175,7 @@ class DiscordClient:
         self._discord = discord.Client(max_ratelimit_timeout=_MAX_RATE_LIMIT_WAIT)
         self._token_source = token_source
         self._exclude = config.exclude
+        self._allow = config.allow
         self._max_requests = config.limits.max_requests_per_tool_call
         self._throttle = Throttle(config.limits.min_seconds_between_requests)
         self._login_lock = asyncio.Lock()
@@ -203,7 +206,7 @@ class DiscordClient:
     async def list_dms(self) -> list[DirectChannel]:
         """Return the open DMs and group DMs, most recent first."""
         channels = await self._private_channels(self._budget())
-        visible = [channel for channel in channels if not self._is_excluded(channel)]
+        visible = [channel for channel in channels if self._dm_block(channel) is None]
         visible.sort(key=lambda channel: channel.last_message_id or 0, reverse=True)
         return [_to_direct_channel(channel) for channel in visible]
 
@@ -224,7 +227,7 @@ class DiscordClient:
         servers = [
             Server(str(guild.id), guild.name)
             for guild in guilds
-            if str(guild.id) not in self._exclude.server_ids
+            if self._server_block(str(guild.id)) is None
         ]
         return sorted(servers, key=lambda server: _fold(server.name or ""))
 
@@ -680,7 +683,7 @@ class DiscordClient:
     ) -> tuple[list[Message | None], int, str | None]:
         """Find where each mention was written, and convert those that may be shown.
 
-        Returns the messages, with None for the excluded ones, how many mentions were dealt
+        Returns the messages, with None for the hidden ones, how many mentions were dealt
         with before running out of requests, and what went wrong, if anything.
         """
         if time.monotonic() >= self._places_expire:
@@ -697,7 +700,7 @@ class DiscordClient:
                 if item["author"]["id"] not in self._exclude.user_ids
             )
             if channel_id not in self._exclude.dm_ids
-            and servers[channel_id] not in self._exclude.server_ids
+            and ((known := servers[channel_id]) is None or self._server_block(known) is None)
         ]
         problem = await self._find_places(wanted, servers, budget) if wanted else None
 
@@ -712,7 +715,7 @@ class DiscordClient:
             if place is None and (hint := servers[channel_id]):
                 place = ServerChannel(channel_id, None, None, Server(hint, None))
             if place is None:
-                # Without its server, the exclusions cannot be checked.
+                # Without its server or DM, the config cannot be applied.
                 if problem is None:
                     unknown += 1
                     continue
@@ -778,15 +781,15 @@ class DiscordClient:
         return None
 
     def _to_mention(self, data: dict[str, Any], place: Place) -> Message | None:
-        """Convert one mention, or return None if its server or DM is excluded."""
+        """Convert one mention, or return None if the config hides its server or DM."""
         create = self._discord._connection.create_message
         if isinstance(place, discord.DMChannel | discord.GroupChannel):
-            if self._is_excluded(place):
+            if self._dm_block(place) is not None:
                 return None
             message = create(channel=place, data=data)  # type: ignore[arg-type]
             return self._to_message(message, _recipients(place), _to_direct_channel(place))
         server_id = place.server.id
-        if server_id in self._exclude.server_ids:
+        if self._server_block(server_id) is not None:
             return None
         channel = self._discord.get_partial_messageable(int(place.id), guild_id=int(server_id))
         message = create(channel=channel, data=data)  # type: ignore[arg-type]
@@ -841,8 +844,8 @@ class DiscordClient:
         return self._channels
 
     def _check_server(self, server_id: str) -> None:
-        if server_id in self._exclude.server_ids:
-            raise ClientError("This server is excluded in the config.")
+        if reason := self._server_block(server_id):
+            raise ClientError(reason)
 
     async def _server_details(self, server_id: str, budget: RequestBudget) -> _ServerDetails:
         self._check_server(server_id)
@@ -884,10 +887,9 @@ class DiscordClient:
         return details
 
     async def _channel(self, channel_id: str, budget: RequestBudget) -> ReadableChannel:
-        """Find a DM, server channel or thread by ID, refusing excluded ones."""
-        excluded = ClientError("This channel is excluded in the config.")
+        """Find a DM, server channel or thread by ID, refusing those hidden by the config."""
         if channel_id in self._exclude.dm_ids:
-            raise excluded
+            raise ClientError(_EXCLUDED_CHANNEL)
         await self._ensure_login(budget)
         channel: Any = None
         if time.monotonic() < self._channels_expire:
@@ -909,8 +911,8 @@ class DiscordClient:
             return channel
         if not isinstance(channel, discord.DMChannel | discord.GroupChannel):
             raise ClientError("This channel has no messages to read.")
-        if self._is_excluded(channel):
-            raise excluded
+        if reason := self._dm_block(channel):
+            raise ClientError(reason)
         return channel
 
     async def _history_page(
@@ -934,12 +936,25 @@ class DiscordClient:
 
         return await self._request(budget, send)
 
-    # Exclusions and conversion
+    # Visibility and conversion
 
-    def _is_excluded(self, channel: PrivateChannel) -> bool:
-        return str(channel.id) in self._exclude.dm_ids or any(
+    def _dm_block(self, channel: PrivateChannel) -> str | None:
+        """Return why the config hides a DM, or None if it can be shown."""
+        if str(channel.id) in self._exclude.dm_ids or any(
             str(user.id) in self._exclude.user_ids for user in _recipients(channel)
-        )
+        ):
+            return _EXCLUDED_CHANNEL
+        if self._allow is not None and str(channel.id) not in self._allow.dm_ids:
+            return "This DM is not in the [allow] section of the config."
+        return None
+
+    def _server_block(self, server_id: str) -> str | None:
+        """Return why the config hides a server, or None if it can be shown."""
+        if server_id in self._exclude.server_ids:
+            return "This server is excluded in the config."
+        if self._allow is not None and server_id not in self._allow.server_ids:
+            return "This server is not in the [allow] section of the config."
+        return None
 
     def _is_hidden(self, message: discord.Message) -> bool:
         return str(message.author.id) in self._exclude.user_ids

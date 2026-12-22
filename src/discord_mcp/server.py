@@ -144,7 +144,7 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             shown = channels[:limit]
             call.count = len(shown)
             if not shown:
-                return "There are no open DMs."
+                return "There are no open DMs to show. The config may hide some."
             summary = f"Showing {len(shown)} of {len(channels)} open DMs."
             return f"{summary}\n{wrap_untrusted(render_channels(shown, zone))}"
 
@@ -157,7 +157,8 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             if not channels:
                 return (
                     "No match. Searched the usernames, display names and group names of open "
-                    "DMs. Closed DMs do not appear until they are reopened in Discord."
+                    "DMs. Closed DMs do not appear until they are reopened in Discord, and the "
+                    "config may hide some."
                 )
             summary = f"Open DMs that match: {len(channels)}."
             return f"{summary}\n{wrap_untrusted(render_channels(channels, zone))}"
@@ -169,7 +170,7 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             servers = await client.list_servers()
             call.count = len(servers)
             if not servers:
-                return "There are no servers."
+                return "There are no servers to show. The config may hide some."
             return f"Servers: {len(servers)}.\n{wrap_untrusted(render_servers(servers))}"
 
     @server.tool(annotations=READ_ONLY, structured_output=False)
@@ -393,7 +394,7 @@ def _search_status(result: SearchResult, searched: str, zone: tzinfo) -> list[st
 
 
 def _omitted(conversation: Conversation) -> str:
-    return f"Left out, from users, servers or DMs excluded in the config: {conversation.omitted}"
+    return f"Left out, from users, servers or DMs hidden by the config: {conversation.omitted}"
 
 
 def _page_status(conversation: Conversation) -> list[str]:

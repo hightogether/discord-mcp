@@ -21,6 +21,11 @@ def run_doctor() -> bool:
         print(f"Config: error. {error}")
     else:
         print(f"Config: OK ({path if path.exists() else f'defaults, no file at {path}'})")
+        if config.allow is not None:
+            print(
+                f"Allowed only: {len(config.allow.dm_ids)} DMs and "
+                f"{len(config.allow.server_ids)} servers, as listed in [allow]"
+            )
 
     token = None
     try:

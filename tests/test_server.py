@@ -147,7 +147,7 @@ def test_read_messages_reports_what_is_missing() -> None:
     assert "PARTIAL RESULT: Stopped early." in status
     assert "has_more: true" in status and "next_cursor: 9" in status
     assert "after set to next_cursor" in status
-    assert "excluded in the config: 2" in status
+    assert "hidden by the config: 2" in status
     assert "private text" in block
     assert fake.arguments["after"] == datetime(2026, 12, 19, 23, tzinfo=UTC)
 

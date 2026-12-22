@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from discord_mcp.config import Config, ConfigError, load_config
+from discord_mcp.config import Allowances, Config, ConfigError, load_config
 
 
 def write(tmp_path: Path, text: str) -> Path:
@@ -33,6 +33,21 @@ def test_values_are_loaded_and_ids_become_strings(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[exclude]\n", None),
+        ("[allow]\n", Allowances()),
+        ("[allow]\ndm_ids = [123]\n", Allowances(dm_ids=frozenset({"123"}))),
+        ('[allow]\nserver_ids = ["9"]\n', Allowances(server_ids=frozenset({"9"}))),
+    ],
+)
+def test_a_missing_allow_section_differs_from_an_empty_one(
+    tmp_path: Path, text: str, expected: Allowances | None
+) -> None:
+    assert load_config(write(tmp_path, text)).allow == expected
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "not toml",
@@ -43,6 +58,12 @@ def test_values_are_loaded_and_ids_become_strings(tmp_path: Path) -> None:
         '[exclude]\nuser_ids = ["alex"]',
         "[exclude]\nuser_ids = [true]",
         "[exclude]\nuser_ids = [-1]",
+        "[allowed]\n",
+        "allow = []",
+        "[allow]\nuser_ids = []",
+        "[allow]\ndm_id = []",
+        '[allow]\ndm_ids = "1"',
+        '[allow]\nserver_ids = ["club"]',
         "[limits]\nmin_seconds_between_requests = -1",
         "[limits]\nmin_seconds_between_requests = nan",
         "[limits]\nmax_requests_per_tool_call = 0",

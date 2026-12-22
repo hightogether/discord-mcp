@@ -136,10 +136,23 @@ min_seconds_between_requests = 1.0
 max_requests_per_tool_call = 10
 ```
 
-- `dm_ids` hides those DMs and group DMs.
+To see only certain DMs and servers, add an `[allow]` section. It is not there by default:
+
+```toml
+[allow]
+dm_ids = ["123456789012345678"]
+server_ids = []
+```
+
+- In `[exclude]`, `dm_ids` hides those DMs and group DMs.
 - `user_ids` hides the DM with that person, every group DM they are in, and their messages
   anywhere else.
 - `server_ids` hides those servers, with their channels and threads.
+- `[allow]` hides every DM and server that is not in its lists, from all tools. An empty or missing
+  list allows none, so the example above shows one DM and no servers. `[exclude]` always wins: an
+  excluded person's DM stays hidden even if it is listed here. Mentions whose DM or server cannot
+  be identified are not shown.
+- `list_dms` and `list_servers` give the IDs. Run them before adding `[allow]`.
 - Requests run one at a time. A call that reaches `max_requests_per_tool_call` returns what it
   has, labeled as partial. Automatic retries after a rate limit or a server error are not counted.
 
@@ -172,7 +185,8 @@ Start with `uv run dmcp doctor`, which checks the config, the keychain and the l
 | `Unknown setting` or `Cannot read ...config.toml` | Fix the config file. The server does not start until it is valid. |
 | The client does not show the server | Run the exact command from its configuration in a terminal. It should wait silently; stop it with Ctrl+C. Check that the paths are complete. |
 | Claude Desktop fails to connect | Look at `~/Library/Logs/Claude/mcp-server-discord.log`. |
-| A DM is missing | Only open DMs are listed. Reopen it in Discord, and check `[exclude]`. |
+| A DM is missing | Only open DMs are listed. Reopen it in Discord, and check `[exclude]` and `[allow]`. |
+| A server is missing | Check `[exclude]` and `[allow]` in the config. |
 | A channel is missing | Only channels you can read are listed. Threads appear when you give their channel. |
 | A result is partial | Continue with its `next_cursor`, narrow the dates, or raise `max_requests_per_tool_call`. |
 

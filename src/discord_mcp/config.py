@@ -22,6 +22,14 @@ class Exclusions:
 
 
 @dataclass(frozen=True, slots=True)
+class Allowances:
+    """The only DMs and servers that may be seen. An empty list allows none."""
+
+    dm_ids: frozenset[str] = frozenset()
+    server_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
 class Limits:
     min_seconds_between_requests: float = 1.0
     max_requests_per_tool_call: int = 10
@@ -31,6 +39,8 @@ class Limits:
 class Config:
     exclude: Exclusions = field(default_factory=Exclusions)
     limits: Limits = field(default_factory=Limits)
+    # None when the file has no [allow] section, which allows everything.
+    allow: Allowances | None = None
 
 
 def config_path() -> Path:
@@ -48,19 +58,28 @@ def load_config(path: Path | None = None) -> Config:
         raise ConfigError(f"Cannot read {path}: {error}") from error
 
     # Unknown names are errors: a misspelled exclusion must not be silently ignored.
-    _reject_unknown(data, {"exclude", "limits"}, "the top level")
+    _reject_unknown(data, {"exclude", "allow", "limits"}, "the top level")
     return Config(
         exclude=_parse_exclusions(_table(data, "exclude")),
         limits=_parse_limits(_table(data, "limits")),
+        allow=_parse_allowances(_table(data, "allow")) if "allow" in data else None,
     )
 
 
 def _parse_exclusions(table: Mapping[str, Any]) -> Exclusions:
     _reject_unknown(table, {"dm_ids", "server_ids", "user_ids"}, "[exclude]")
     return Exclusions(
-        dm_ids=_ids(table, "dm_ids"),
-        server_ids=_ids(table, "server_ids"),
-        user_ids=_ids(table, "user_ids"),
+        dm_ids=_ids(table, "exclude", "dm_ids"),
+        server_ids=_ids(table, "exclude", "server_ids"),
+        user_ids=_ids(table, "exclude", "user_ids"),
+    )
+
+
+def _parse_allowances(table: Mapping[str, Any]) -> Allowances:
+    _reject_unknown(table, {"dm_ids", "server_ids"}, "[allow]")
+    return Allowances(
+        dm_ids=_ids(table, "allow", "dm_ids"),
+        server_ids=_ids(table, "allow", "server_ids"),
     )
 
 
@@ -85,16 +104,16 @@ def _table(data: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     return table
 
 
-def _ids(table: Mapping[str, Any], name: str) -> frozenset[str]:
+def _ids(table: Mapping[str, Any], section: str, name: str) -> frozenset[str]:
     """Read a list of Discord IDs, written either as strings or as integers."""
     values = table.get(name, [])
     if not isinstance(values, list):
-        raise ConfigError(f"exclude.{name} must be a list of Discord IDs.")
+        raise ConfigError(f"{section}.{name} must be a list of Discord IDs.")
     ids = set()
     for value in values:
         text = str(value) if type(value) is int else value
         if not isinstance(text, str) or not (text.isascii() and text.isdigit()):
-            raise ConfigError(f"exclude.{name} must contain only numeric Discord IDs.")
+            raise ConfigError(f"{section}.{name} must contain only numeric Discord IDs.")
         ids.add(text)
     return frozenset(ids)
 
