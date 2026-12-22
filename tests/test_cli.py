@@ -1,5 +1,6 @@
 import getpass
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +9,7 @@ import pytest
 from discord_mcp import doctor, keychain
 from discord_mcp.__main__ import main
 from discord_mcp.client import AccessHaltedError
+from discord_mcp.config import Config
 from discord_mcp.models import Account
 
 TOKEN = "secret-token-value"
@@ -15,7 +17,10 @@ TOKEN = "secret-token-value"
 
 class FakeClient:
     error: Exception | None = None
-    tokens: list[str] = []
+    tokens: list[str | None] = []
+
+    def __init__(self, config: Config, token_source: Callable[[], str | None]) -> None:
+        self.token_source = token_source
 
     async def __aenter__(self) -> "FakeClient":
         return self
@@ -23,8 +28,8 @@ class FakeClient:
     async def __aexit__(self, *args: Any) -> None:
         pass
 
-    async def login(self, token: str) -> Account:
-        self.tokens.append(token)
+    async def login(self) -> Account:
+        self.tokens.append(self.token_source())
         if self.error:
             raise self.error
         return Account(id="42", username="daniel")
@@ -109,3 +114,13 @@ def test_doctor_reports_a_login_failure(
     monkeypatch.setattr(FakeClient, "error", AccessHaltedError("Discord rejected the token."))
     assert main(["doctor"]) == 1
     assert "Discord rejected the token." in capsys.readouterr().out
+
+
+def test_serve_refuses_a_broken_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "broken.toml"
+    path.write_text("[excludes]\n")
+    monkeypatch.setattr("discord_mcp.config.config_path", lambda: path)
+    assert main(["serve"]) == 1
+    assert "Unknown setting" in capsys.readouterr().err

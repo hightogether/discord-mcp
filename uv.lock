@@ -284,6 +284,7 @@ dependencies = [
     { name = "keyring" },
     { name = "mcp" },
     { name = "platformdirs" },
+    { name = "tzlocal" },
 ]
 
 [package.dev-dependencies]
@@ -299,6 +300,7 @@ requires-dist = [
     { name = "keyring", specifier = ">=25.7.0" },
     { name = "mcp", specifier = ">=2.4.0,<3" },
     { name = "platformdirs", specifier = ">=4.16.0" },
+    { name = "tzlocal", specifier = ">=5.4.5" },
 ]
 
 [package.metadata.requires-dev]

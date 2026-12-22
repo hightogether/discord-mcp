@@ -51,9 +51,17 @@ def _auth_clear() -> int:
 
 
 def _serve() -> int:
+    from .client import DiscordClient
+    from .config import ConfigError, load_config
     from .server import create_server
 
-    create_server().run("stdio")
+    # Refuse to start with a broken config, because its exclusions could not be applied.
+    try:
+        config = load_config()
+    except ConfigError as error:
+        print(error, file=sys.stderr)
+        return 1
+    create_server(DiscordClient(config, keychain.get_token)).run("stdio")
     return 0
 
 

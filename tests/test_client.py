@@ -12,6 +12,7 @@ from discord.http import HTTPClient
 from discord.utils import Headers
 
 from discord_mcp.client import AccessHaltedError, ClientError, DiscordClient
+from discord_mcp.config import Config, Limits
 
 TOKEN = "secret-token-value"
 USER = {"id": "42", "username": "daniel", "discriminator": "0", "avatar": None}
@@ -37,6 +38,10 @@ def install(monkeypatch: pytest.MonkeyPatch, result: Any) -> FakeApi:
     return api
 
 
+def make_client() -> DiscordClient:
+    return DiscordClient(Config(limits=Limits(0, 10)), lambda: TOKEN)
+
+
 def response(status: int) -> Any:
     return SimpleNamespace(status=status, reason="reason")
 
@@ -56,8 +61,8 @@ def test_login_returns_the_account_without_opening_the_gateway(
     install(monkeypatch, USER)
 
     async def run() -> None:
-        async with DiscordClient() as client:
-            account = await client.login(TOKEN)
+        async with make_client() as client:
+            account = await client.login()
         assert account.id == "42"
         assert account.username == "daniel"
 
@@ -79,10 +84,10 @@ def test_account_problems_halt_further_requests(
     api = install(monkeypatch, error)
 
     async def run() -> None:
-        async with DiscordClient() as client:
+        async with make_client() as client:
             for _ in range(2):
                 with pytest.raises(AccessHaltedError, match="official Discord app"):
-                    await client.login(TOKEN)
+                    await client.login()
 
     asyncio.run(run())
     assert api.calls == 1
@@ -104,10 +109,10 @@ def test_other_errors_are_readable_and_do_not_halt(
     api = install(monkeypatch, error)
 
     async def run() -> None:
-        async with DiscordClient() as client:
+        async with make_client() as client:
             for _ in range(2):
                 with pytest.raises(ClientError, match=message) as caught:
-                    await client.login(TOKEN)
+                    await client.login()
                 assert not isinstance(caught.value, AccessHaltedError)
 
     asyncio.run(run())
@@ -121,8 +126,8 @@ def test_token_never_appears_in_errors_or_logs(
     install(monkeypatch, discord.HTTPException(response(401), f"bad {TOKEN}"))
 
     async def run() -> None:
-        async with DiscordClient() as client:
-            await client.login(TOKEN)
+        async with make_client() as client:
+            await client.login()
 
     with pytest.raises(AccessHaltedError) as caught:
         asyncio.run(run())

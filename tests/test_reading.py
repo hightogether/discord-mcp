@@ -1,0 +1,319 @@
+"""Tests for the reading methods of client.py, against a simulated Discord API."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import discord
+import pytest
+from discord.http import HTTPClient, Route
+from discord.utils import time_snowflake
+
+from discord_mcp.client import AccessHaltedError, ClientError, DiscordClient
+from discord_mcp.config import Config, Exclusions, Limits
+
+START = datetime(2026, 12, 1, tzinfo=UTC)
+DM, GROUP, SERVER_CHANNEL = 100000000000000001, 100000000000000002, 100000000000000003
+ME, ALEX, JOSE = 200000000000000001, 200000000000000002, 200000000000000003
+
+
+def user(id: int, name: str) -> dict[str, Any]:
+    return {
+        "id": str(id),
+        "username": name,
+        "global_name": name.title(),
+        "discriminator": "0",
+        "avatar": None,
+    }
+
+
+USERS = {ME: user(ME, "daniel"), ALEX: user(ALEX, "alex"), JOSE: user(JOSE, "josé")}
+
+
+def message_id(index: int) -> int:
+    """Message number `index` is sent that many hours after START."""
+    return time_snowflake(START + timedelta(hours=index))
+
+
+def message(index: int, author: int = ALEX, **changes: Any) -> dict[str, Any]:
+    return {
+        "id": str(message_id(index)),
+        "channel_id": str(DM),
+        "author": USERS[author],
+        "content": f"message {index}",
+        "timestamp": (START + timedelta(hours=index)).isoformat(),
+        "edited_timestamp": None,
+        "tts": False,
+        "mention_everyone": False,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": [],
+        "embeds": [],
+        "pinned": False,
+        "type": 0,
+    } | changes
+
+
+class FakeDiscord:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self.requests: list[str] = []
+        self.fail_after: int | None = None
+        self.channels = [
+            {"id": str(DM), "type": 1, "recipients": [USERS[ALEX]], "last_message_id": "5"},
+            {
+                "id": str(GROUP),
+                "type": 3,
+                "name": "Road trip",
+                "owner_id": str(ALEX),
+                "recipients": [USERS[ALEX], USERS[JOSE]],
+                "last_message_id": str(message_id(1)),
+            },
+        ]
+
+    async def request(self, route: Route, **kwargs: Any) -> Any:
+        path = route.url.split("/api/v9")[-1]
+        self.requests.append(f"{route.method} {path}")
+        if self.fail_after is not None and len(self.requests) > self.fail_after:
+            raise discord.HTTPException(SimpleNamespace(status=401, reason="x"), "x")
+        if path == "/users/@me":
+            return USERS[ME]
+        if path == "/users/@me/channels":
+            return self.channels
+        if path.endswith("/messages"):
+            return self._history(kwargs["params"])
+        if path == f"/channels/{SERVER_CHANNEL}":
+            return {
+                "id": str(SERVER_CHANNEL),
+                "type": 0,
+                "guild_id": "300000000000000001",
+                "name": "general",
+                "position": 0,
+                "permission_overwrites": [],
+            }
+        for channel in self.channels:
+            if path == f"/channels/{channel['id']}":
+                return channel
+        raise AssertionError(f"Unexpected request: {path}")
+
+    def _history(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Like Discord: newest first, and `after` returns the ones closest to it."""
+        ordered = sorted(self.messages, key=lambda item: int(item["id"]))
+        if "after" in params:
+            later = [item for item in ordered if int(item["id"]) > int(params["after"])]
+            return later[: params["limit"]][::-1]
+        if "before" in params:
+            ordered = [item for item in ordered if int(item["id"]) < int(params["before"])]
+        return ordered[-params["limit"] :][::-1]
+
+
+@pytest.fixture
+def api(monkeypatch: pytest.MonkeyPatch) -> FakeDiscord:
+    fake = FakeDiscord()
+    # As a static method, so that the client instance is not passed to it.
+    monkeypatch.setattr(HTTPClient, "request", staticmethod(fake.request))
+    return fake
+
+
+def use[T](
+    action: Callable[[DiscordClient], Awaitable[T]],
+    exclude: Exclusions | None = None,
+    max_requests: int = 10,
+) -> T:
+    async def run() -> T:
+        config = Config(exclude or Exclusions(), Limits(0, max_requests))
+        async with DiscordClient(config, lambda: "token") as client:
+            return await action(client)
+
+    return asyncio.run(run())
+
+
+def indexes(messages: Any) -> list[int]:
+    return [int(item.content.split()[-1]) for item in messages]
+
+
+def test_list_dms_is_sorted_by_activity_and_cached(api: FakeDiscord) -> None:
+    async def twice(client: DiscordClient) -> Any:
+        await client.list_dms()
+        return await client.list_dms()
+
+    channels = use(twice)
+    assert [channel.id for channel in channels] == [str(GROUP), str(DM)]
+    assert channels[0].name == "Road trip"
+    assert channels[0].last_activity == START + timedelta(hours=1)
+    assert api.requests == ["GET /users/@me", "GET /users/@me/channels"]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [("ALEX", [GROUP, DM]), ("jose", [GROUP]), ("road", [GROUP]), ("nobody", [])],
+)
+def test_find_dms(api: FakeDiscord, query: str, expected: list[int]) -> None:
+    channels = use(lambda client: client.find_dms(query))
+    assert [int(channel.id) for channel in channels] == expected
+
+
+def test_newest_messages_come_first_and_the_cursor_goes_back(api: FakeDiscord) -> None:
+    api.messages = [message(index) for index in range(250)]
+    page = use(lambda client: client.read_messages(str(DM), limit=120))
+    assert indexes(page.messages) == list(range(130, 250))
+    assert page.has_more and not page.forward
+    assert page.next_cursor == str(message_id(130))
+
+    cursor = int(page.next_cursor)
+    rest = use(lambda client: client.read_messages(str(DM), before=cursor, limit=130))
+    assert indexes(rest.messages) == list(range(130))
+    assert not rest.has_more and rest.next_cursor is None
+
+
+def test_a_date_range_is_read_forward_without_gaps(api: FakeDiscord) -> None:
+    api.messages = [message(index) for index in range(400)]
+    after, before = START + timedelta(hours=10), START + timedelta(hours=300)
+    seen: list[int] = []
+    bound: datetime | int = after
+    for _ in range(10):
+        page = use(
+            lambda client, bound=bound: client.read_messages(  # type: ignore[misc]
+                str(DM), after=bound, before=before, limit=100
+            )
+        )
+        seen += indexes(page.messages)
+        if not page.has_more:
+            break
+        assert page.next_cursor is not None
+        bound = int(page.next_cursor)
+    assert seen == list(range(10, 300))
+
+
+def test_exactly_the_limit_has_no_more(api: FakeDiscord) -> None:
+    api.messages = [message(index) for index in range(100)]
+    assert not use(lambda client: client.read_messages(str(DM), limit=100)).has_more
+
+
+def test_the_request_limit_gives_a_labeled_partial_result(api: FakeDiscord) -> None:
+    api.messages = [message(index) for index in range(500)]
+    # Login, channel and one page.
+    page = use(lambda client: client.read_messages(str(DM), limit=300), max_requests=3)
+    assert len(api.requests) == 3
+    assert indexes(page.messages) == list(range(400, 500))
+    assert page.has_more and page.next_cursor == str(message_id(400))
+    assert "limit of 3 requests" in (page.partial_reason or "")
+
+
+def test_a_rejected_session_keeps_what_was_read_and_stops(api: FakeDiscord) -> None:
+    api.messages = [message(index) for index in range(500)]
+    api.fail_after = 3
+
+    async def read_then_list(client: DiscordClient) -> Any:
+        page = await client.read_messages(str(DM), limit=300)
+        with pytest.raises(AccessHaltedError):
+            await client.list_dms()
+        return page
+
+    page = use(read_then_list)
+    assert len(page.messages) == 100
+    assert "official Discord app" in (page.partial_reason or "")
+    assert len(api.requests) == 4
+
+
+@pytest.mark.parametrize(
+    "exclude",
+    [Exclusions(dm_ids=frozenset({str(GROUP)})), Exclusions(user_ids=frozenset({str(JOSE)}))],
+)
+def test_excluded_conversations_are_hidden(api: FakeDiscord, exclude: Exclusions) -> None:
+    assert [c.id for c in use(lambda client: client.list_dms(), exclude)] == [str(DM)]
+    assert use(lambda client: client.find_dms("road"), exclude) == []
+    with pytest.raises(ClientError, match="excluded"):
+        use(lambda client: client.read_messages(str(GROUP)), exclude)
+    assert not any("messages" in request for request in api.requests)
+
+
+def test_excluded_people_are_removed_from_other_conversations(api: FakeDiscord) -> None:
+    hidden = message(1, author=JOSE, content="hidden text")
+    api.messages = [
+        hidden,
+        message(
+            2,
+            content=f"hi <@{JOSE}>",
+            mentions=[USERS[JOSE]],
+            type=19,
+            message_reference={"message_id": hidden["id"], "channel_id": str(DM)},
+            referenced_message=hidden,
+        ),
+    ]
+    page = use(
+        lambda client: client.read_messages(str(DM)), Exclusions(user_ids=frozenset({str(JOSE)}))
+    )
+    assert page.omitted == 1
+    assert "hidden text" not in repr(page) and "jos" not in repr(page).casefold()
+    assert page.messages[0].content == "hi @[excluded user]"
+    assert page.messages[0].reply is not None and page.messages[0].reply.text is None
+
+
+def test_message_details(api: FakeDiscord) -> None:
+    original = message(1, content="are we on?")
+    attachment = {
+        "id": "1",
+        "filename": "map.png",
+        "content_type": "image/png",
+        "size": 245760,
+        "url": "u",
+        "proxy_url": "p",
+    }
+    snapshot = {
+        "message": {
+            "type": 0,
+            "content": "old news",
+            "embeds": [],
+            "attachments": [attachment],
+            "timestamp": START.isoformat(),
+            "edited_timestamp": None,
+        }
+    }
+    api.messages = [
+        original,
+        message(
+            2,
+            author=ME,
+            content=f"yes <@{ALEX}> <:wave:{DM}>",
+            mentions=[USERS[ALEX]],
+            type=19,
+            message_reference={"message_id": original["id"], "channel_id": str(DM)},
+            referenced_message=original,
+            embeds=[{"type": "link", "title": "A page"}],
+            sticker_items=[{"id": "9", "name": "Cat", "format_type": 1}],
+        ),
+        message(
+            3,
+            content="",
+            message_reference={"type": 1, "message_id": "77", "channel_id": "78"},
+            message_snapshots=[snapshot],
+        ),
+    ]
+    _, reply, forward = use(lambda client: client.read_messages(str(DM))).messages
+    assert reply.is_me
+    assert reply.content == "yes @Alex :wave:"
+    assert reply.reply is not None and reply.reply.text == "are we on?"
+    assert (reply.embeds[0].kind, reply.embeds[0].title) == ("link", "A page")
+    assert reply.stickers == ("Cat",)
+    assert forward.forwarded == "old news" and forward.reply is None
+    assert forward.attachments[0].name == "map.png"
+
+
+def test_server_channels_and_reversed_ranges_are_refused(api: FakeDiscord) -> None:
+    with pytest.raises(ClientError, match="Only DMs"):
+        use(lambda client: client.read_messages(str(SERVER_CHANNEL)))
+    with pytest.raises(ClientError, match="earlier"):
+        use(
+            lambda client: client.read_messages(
+                str(DM), after=START + timedelta(days=1), before=START
+            )
+        )
+
+
+def test_only_get_requests_are_sent(api: FakeDiscord) -> None:
+    api.messages = [message(1)]
+    use(lambda client: client.read_messages(str(DM)))
+    assert all(request.startswith("GET ") for request in api.requests)

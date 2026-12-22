@@ -10,6 +10,7 @@ dependencies = [
     "keyring>=25.7.0",
     "mcp>=2.4.0,<3",
     "platformdirs>=4.16.0",
+    "tzlocal>=5.4.5",
 ]
 
 [project.scripts]
