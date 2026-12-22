@@ -161,5 +161,5 @@ def test_context_surrounds_the_message(api: FakeDiscord) -> None:
 
 def test_context_of_a_missing_message(api: FakeDiscord) -> None:
     api.messages = [message(1)]
-    with pytest.raises(ClientError, match="not in this conversation"):
+    with pytest.raises(ClientError, match="not in this channel"):
         use(lambda client: client.get_message_context(str(DM), str(message_id(5))))

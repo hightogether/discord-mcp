@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from mcp import Client
 
-from discord_mcp.client import ClientError
+from discord_mcp.client import ClientError, RequestRejectedError
 from discord_mcp.models import (
     Conversation,
     DirectChannel,
@@ -17,6 +17,9 @@ from discord_mcp.models import (
     Message,
     Person,
     SearchResult,
+    Server,
+    ServerChannel,
+    ThreadList,
 )
 from discord_mcp.server import create_server
 
@@ -26,11 +29,18 @@ CHANNEL = DirectChannel(CHANNEL_ID, False, None, (ALEX,), datetime(2026, 12, 20,
 MESSAGE = Message("9", ALEX, False, datetime(2026, 12, 20, tzinfo=UTC), "private text")
 
 
+SERVER_ID = "300000000000000001"
+SERVER = Server(SERVER_ID, "Club")
+GENERAL = ServerChannel("400000000000000001", "general", "text", SERVER, category="Main")
+THREAD = ServerChannel("500000000000000001", "plans", "public_thread", SERVER)
+
+
 class FakeDiscordClient:
     def __init__(self) -> None:
         self.channels = [CHANNEL, CHANNEL]
         self.conversation = Conversation(CHANNEL, (MESSAGE,), forward=True)
         self.result = SearchResult(self.conversation, total=1)
+        self.thread_error: Exception | None = None
         self.error: Exception | None = None
         self.arguments: dict[str, Any] = {}
 
@@ -55,6 +65,21 @@ class FakeDiscordClient:
     async def search_messages(self, channel_id: str, query: str, **arguments: Any) -> SearchResult:
         self.arguments = arguments
         return self.result
+
+    async def search_server(self, server_id: str, query: str, **arguments: Any) -> SearchResult:
+        self.arguments = {"server_id": server_id}
+        return self.result
+
+    async def list_servers(self) -> list[Server]:
+        return [SERVER]
+
+    async def list_channels(self, server_id: str) -> list[ServerChannel]:
+        return [GENERAL]
+
+    async def list_threads(self, server_id: str, channel_id: str) -> ThreadList:
+        if self.thread_error:
+            raise self.thread_error
+        return ThreadList(GENERAL, (THREAD,), has_more=True)
 
     async def get_message_context(
         self, channel_id: str, message_id: str, around: int
@@ -84,6 +109,8 @@ def test_the_registered_tools_are_read_only() -> None:
         "read_messages",
         "search_messages",
         "get_message_context",
+        "list_servers",
+        "list_channels",
     }
     assert all(tool.annotations and tool.annotations.read_only_hint for tool in tools)
 
@@ -142,6 +169,33 @@ def test_a_partial_scan_says_how_far_back_it_looked() -> None:
     assert "700 messages, back to 2026-11-01 01:00+01:00" in text
     assert "only part of the range" in text
     assert "PARTIAL RESULT: Stopped early." in text
+
+
+def test_search_needs_exactly_one_place() -> None:
+    fake = FakeDiscordClient()
+    for places in ({}, {"channel_id": CHANNEL_ID, "server_id": SERVER_ID}):
+        is_error, text = call(fake, "search_messages", query="x", **places)
+        assert is_error and "exactly one" in text
+    assert not call(fake, "search_messages", query="x", server_id=SERVER_ID)[0]
+    assert fake.arguments == {"server_id": SERVER_ID}
+
+
+def test_server_and_channel_lists() -> None:
+    fake = FakeDiscordClient()
+    assert f"- Club | server {SERVER_ID}" in call(fake, "list_servers")[1]
+
+    _, text = call(fake, "list_channels", server_id=SERVER_ID)
+    assert f"- #general | channel {GENERAL.id} | text | category Main" in text
+    assert "Threads are not shown" in text
+
+    _, text = call(fake, "list_channels", server_id=SERVER_ID, channel_id=GENERAL.id)
+    assert "Active threads in this channel: 1" in text and "There are more" in text
+    assert f'- thread "plans" | channel {THREAD.id}' in text
+
+    fake.thread_error = RequestRejectedError("Discord denied access (403).")
+    is_error, text = call(fake, "list_channels", server_id=SERVER_ID, channel_id=GENERAL.id)
+    assert not is_error
+    assert "threads could not be listed: Discord denied access" in text and "#general" in text
 
 
 def test_context_marks_the_message() -> None:

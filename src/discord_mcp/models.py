@@ -31,6 +31,36 @@ class DirectChannel:
 
 
 @dataclass(frozen=True, slots=True)
+class Server:
+    id: str
+    # None when the name was not needed and has not been fetched.
+    name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ServerChannel:
+    """A channel or thread in a server."""
+
+    id: str
+    name: str | None
+    # Discord's name for the channel type, such as "text", "forum" or "public_thread".
+    kind: str | None
+    server: Server
+    category: str | None = None
+    last_activity: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ThreadList:
+    """Active threads of one channel, most recent activity first."""
+
+    channel: ServerChannel
+    threads: tuple[ServerChannel, ...]
+    has_more: bool
+    partial_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Attachment:
     name: str
     content_type: str | None
@@ -65,13 +95,16 @@ class Message:
     stickers: tuple[str, ...] = ()
     poll: str | None = None
     system_event: str | None = None
+    # Set only when the messages of one page come from different channels.
+    channel: ServerChannel | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Conversation:
-    """One page of a conversation, in chronological order."""
+    """One page of messages, in chronological order."""
 
-    channel: DirectChannel
+    # A server when the messages come from several of its channels.
+    channel: DirectChannel | ServerChannel | Server
     messages: tuple[Message, ...]
     # True when the page moves forward in time, so the next one follows its last message.
     forward: bool

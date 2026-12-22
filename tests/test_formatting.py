@@ -12,6 +12,8 @@ from discord_mcp.models import (
     Message,
     Person,
     Reply,
+    Server,
+    ServerChannel,
 )
 
 MADRID = ZoneInfo("Europe/Madrid")
@@ -64,10 +66,21 @@ def test_links_and_highlight() -> None:
     moment = datetime(2026, 12, 20, tzinfo=UTC)
     conversation = Conversation(channel, (message("1", moment), message("2", moment)), True)
     text = render_transcript(conversation, MADRID, links=True, highlight="2")
-    assert (
-        "\n[2026-12-20 01:00] Alex (id:1): hi\n  https://discord.com/channels/@me/123/1\n" in text
-    )
+    link = "https://discord.com/channels/@me/123/1"
+    assert f"\n[2026-12-20 01:00] Alex (id:1): hi\n  {link} (author: user 2)\n" in text
     assert "\n>> [2026-12-20 01:00] Alex (id:2)" in text
+
+
+def test_server_results_name_each_channel() -> None:
+    server = Server("300", "Club")
+    moment = datetime(2026, 12, 20, tzinfo=UTC)
+    named = ServerChannel("5", "general", "text", server)
+    thread = ServerChannel("6", "plans", "public_thread", server)
+    messages = (message("1", moment, channel=named), message("2", moment, channel=thread))
+    text = render_transcript(Conversation(server, messages, False), MADRID, links=True)
+    assert text.startswith("# Several channels in Club (server 300)\n")
+    assert "Alex in #general (channel 5) (id:1): hi\n  https://discord.com/channels/300/5/1" in text
+    assert 'Alex in thread "plans" (channel 6) (id:2)' in text
 
 
 def test_clock_changes_show_the_offset_on_each_line() -> None:

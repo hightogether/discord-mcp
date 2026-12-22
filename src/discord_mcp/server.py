@@ -20,10 +20,17 @@ from .client import (
     MAX_SEARCH_RESULTS,
     ClientError,
     DiscordClient,
+    RequestRejectedError,
 )
-from .formatting import render_channels, render_transcript, wrap_untrusted
+from .formatting import (
+    render_channels,
+    render_server_channels,
+    render_servers,
+    render_transcript,
+    wrap_untrusted,
+)
 from .keychain import KeychainError
-from .models import Conversation, SearchResult
+from .models import Conversation, SearchResult, ThreadList
 from .times import BoundError, parse_bound
 
 INSTRUCTIONS = """\
@@ -36,8 +43,8 @@ To summarize a conversation, find it with find_dm or list_dms, then call read_me
 While has_more is true, the result is incomplete: keep reading with next_cursor, or say
 which part was read.
 
-To find something said in a conversation, call search_messages, then get_message_context
-with a message ID from the results.
+To find something that was said, call search_messages on a DM, channel or server, then
+get_message_context with the channel ID and message ID of a result.
 """
 
 READ_ONLY = ToolAnnotations(
@@ -46,6 +53,9 @@ READ_ONLY = ToolAnnotations(
 
 ChannelId = Annotated[
     str, Field(pattern=r"^[0-9]{15,20}$", description="Channel ID, as a string of digits")
+]
+ServerId = Annotated[
+    str, Field(pattern=r"^[0-9]{15,20}$", description="Server ID, as a string of digits")
 ]
 MessageId = Annotated[
     str, Field(pattern=r"^[0-9]{15,20}$", description="Message ID, as a string of digits")
@@ -80,6 +90,8 @@ def _tool_call(name: str) -> Iterator[_Call]:
     try:
         yield call
         outcome = "ok"
+    except ToolError:
+        raise
     except (ClientError, KeychainError, BoundError) as error:
         raise ToolError(str(error)) from None
     except Exception as error:
@@ -134,13 +146,49 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             return f"{summary}\n{wrap_untrusted(render_channels(channels, zone))}"
 
     @server.tool(annotations=READ_ONLY, structured_output=False)
+    async def list_servers() -> str:
+        """List the servers the owner has joined."""
+        with _tool_call("list_servers") as call:
+            servers = await client.list_servers()
+            call.count = len(servers)
+            if not servers:
+                return "There are no servers."
+            return f"Servers: {len(servers)}.\n{wrap_untrusted(render_servers(servers))}"
+
+    @server.tool(annotations=READ_ONLY, structured_output=False)
+    async def list_channels(server_id: ServerId, channel_id: ChannelId | None = None) -> str:
+        """List the channels of a server that the owner can read.
+
+        Threads are not included. To list the active threads of one channel or forum instead,
+        give its channel_id too.
+        """
+        with _tool_call("list_channels") as call:
+            notes = []
+            if channel_id is not None:
+                try:
+                    found = await client.list_threads(server_id, channel_id)
+                except RequestRejectedError as error:
+                    notes.append(f"The active threads could not be listed: {error}")
+                else:
+                    call.count = len(found.threads)
+                    return _thread_list(found, zone)
+            else:
+                notes.append("Threads are not shown. Give a channel_id to list its active ones.")
+            channels = await client.list_channels(server_id)
+            call.count = len(channels)
+            if not channels:
+                return "There are no readable channels in this server."
+            notes.insert(0, f"Readable channels: {len(channels)}.")
+            return "\n".join([*notes, wrap_untrusted(render_server_channels(channels, zone))])
+
+    @server.tool(annotations=READ_ONLY, structured_output=False)
     async def read_messages(
         channel_id: ChannelId,
         after: After = None,
         before: Before = None,
         limit: Annotated[int, Field(ge=1, le=MAX_MESSAGES)] = 100,
     ) -> str:
-        """Read a DM or group DM as a chronological transcript.
+        """Read a DM, server channel or thread as a chronological transcript.
 
         Without `after`, returns the most recent messages. The id on each line is the message ID.
         """
@@ -163,25 +211,31 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
     @server.tool(annotations=READ_ONLY, structured_output=False)
     async def search_messages(
         query: Annotated[str, Field(pattern=r"\S", max_length=1024)],
-        channel_id: ChannelId,
+        channel_id: ChannelId | None = None,
+        server_id: ServerId | None = None,
         author_id: AuthorId = None,
         after: After = None,
         before: Before = None,
         limit: Annotated[int, Field(ge=1, le=MAX_SEARCH_RESULTS)] = 25,
     ) -> str:
-        """Search a DM or group DM by text, and optionally by author and date.
+        """Search by text, and optionally by author and date.
 
-        Returns the newest matches, oldest first, with a link to each.
+        Give exactly one of channel_id (a DM, server channel or thread) and server_id (every
+        readable channel of a server). Returns the newest matches, oldest first, with links.
         """
         with _tool_call("search_messages") as call:
-            result = await client.search_messages(
-                channel_id,
-                query,
-                author_id=author_id,
-                after=parse_bound(after, zone) if after else None,
-                before=parse_bound(before, zone) if before else None,
-                limit=limit,
-            )
+            start = parse_bound(after, zone) if after else None
+            end = parse_bound(before, zone) if before else None
+            if channel_id is not None and server_id is None:
+                result = await client.search_messages(
+                    channel_id, query, author_id=author_id, after=start, before=end, limit=limit
+                )
+            elif server_id is not None and channel_id is None:
+                result = await client.search_server(
+                    server_id, query, author_id=author_id, after=start, before=end, limit=limit
+                )
+            else:
+                raise ToolError("Give exactly one of channel_id and server_id.")
             call.count = len(result.page.messages)
             searched = f"author={author_id or 'any'}, {_period(after, before, zone)}"
             status = "\n".join(
@@ -208,6 +262,16 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             return "\n".join([*lines, wrap_untrusted(transcript)])
 
     return server
+
+
+def _thread_list(found: ThreadList, zone: tzinfo) -> str:
+    lines = [f"Active threads in this channel: {len(found.threads)}. Archived ones are not shown."]
+    if found.partial_reason:
+        lines.append(f"PARTIAL RESULT: {found.partial_reason}")
+    if found.has_more:
+        lines.append("There are more active threads. These are the ones with the latest activity.")
+    listing = render_server_channels([found.channel, *found.threads], zone)
+    return "\n".join([*lines, wrap_untrusted(listing)])
 
 
 def _period(after: str | None, before: str | None, zone: tzinfo) -> str:

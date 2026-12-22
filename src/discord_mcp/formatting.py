@@ -6,7 +6,15 @@ from collections import defaultdict
 from collections.abc import Iterable
 from datetime import datetime, tzinfo
 
-from .models import Attachment, Conversation, DirectChannel, Message, Person
+from .models import (
+    Attachment,
+    Conversation,
+    DirectChannel,
+    Message,
+    Person,
+    Server,
+    ServerChannel,
+)
 
 _REPLY_LENGTH = 80
 _BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
@@ -31,14 +39,42 @@ def _render_channel(channel: DirectChannel, timezone: tzinfo) -> str:
         f"{_one_line(p.display_name)} (@{_one_line(p.username)}, user {p.id})"
         for p in channel.participants
     )
-    activity = (
-        channel.last_activity.astimezone(timezone).isoformat(sep=" ", timespec="minutes")
-        if channel.last_activity
-        else "none"
-    )
+    activity = _activity(channel.last_activity, timezone)
     kind = "Group DM" if channel.is_group else "DM"
     name = f' "{_one_line(channel.name)}"' if channel.name else ""
     return f"- {kind}{name} | channel {channel.id} | with {people} | last activity {activity}"
+
+
+def _activity(moment: datetime | None, timezone: tzinfo) -> str:
+    if moment is None:
+        return "none"
+    return moment.astimezone(timezone).isoformat(sep=" ", timespec="minutes")
+
+
+def render_servers(servers: Iterable[Server]) -> str:
+    return "\n".join(f"- {_server_name(server)} | server {server.id}" for server in servers)
+
+
+def render_server_channels(channels: Iterable[ServerChannel], timezone: tzinfo) -> str:
+    lines = []
+    for channel in channels:
+        category = f" | category {_one_line(channel.category)}" if channel.category else ""
+        lines.append(
+            f"- {_place_name(channel)} | channel {channel.id} | {channel.kind}{category}"
+            f" | last activity {_activity(channel.last_activity, timezone)}"
+        )
+    return "\n".join(lines)
+
+
+def _server_name(server: Server) -> str:
+    return _one_line(server.name) if server.name else f"server {server.id}"
+
+
+def _place_name(channel: ServerChannel) -> str:
+    if channel.name is None:
+        return f"channel {channel.id}"
+    name = _one_line(channel.name)
+    return f'thread "{name}"' if channel.kind and channel.kind.endswith("thread") else f"#{name}"
 
 
 def render_transcript(
@@ -50,10 +86,11 @@ def render_transcript(
 ) -> str:
     """Render the messages, which must be in chronological order.
 
-    Optionally add a link to each one, and mark the one with the highlighted ID.
+    Optionally add a link and the author's ID to each one, and mark the one with the highlighted ID.
     """
     channel = conversation.channel
-    title = f"# {_channel_title(channel)} (channel {channel.id})"
+    kind = "server" if isinstance(channel, Server) else "channel"
+    title = f"# {_channel_title(channel)} ({kind} {channel.id})"
     messages = conversation.messages
     if not messages:
         return title
@@ -74,11 +111,21 @@ def render_transcript(
         if message.id == highlight:
             lines[index] = f">> {lines[index]}"
         if links:
-            lines[index] += f"\n  https://discord.com/channels/@me/{channel.id}/{message.id}"
+            link = _link(message.channel or channel, message.id)
+            lines[index] += f"\n  {link} (author: user {message.author.id})"
     return "\n".join([title, header, "", *lines])
 
 
-def _channel_title(channel: DirectChannel) -> str:
+def _link(channel: DirectChannel | ServerChannel | Server, message_id: str) -> str:
+    server = channel.server.id if isinstance(channel, ServerChannel) else "@me"
+    return f"https://discord.com/channels/{server}/{channel.id}/{message_id}"
+
+
+def _channel_title(channel: DirectChannel | ServerChannel | Server) -> str:
+    if isinstance(channel, Server):
+        return f"Several channels in {_server_name(channel)}"
+    if isinstance(channel, ServerChannel):
+        return f"{_place_name(channel)} in {_server_name(channel.server)}"
     people = ", ".join(_one_line(person.display_name) for person in channel.participants)
     if not channel.is_group:
         return f"DM with {people}"
@@ -126,7 +173,10 @@ def _render_message(
 
     offset = f" {_offset(moment)}" if show_offset else ""
     body = " ".join(parts) or "[no readable content]"
-    line = f"[{moment:%Y-%m-%d %H:%M}{offset}] {names[message.author.id]} (id:{message.id}): {body}"
+    author = names[message.author.id]
+    if message.channel:
+        author += f" in {_place_name(message.channel)} (channel {message.channel.id})"
+    line = f"[{moment:%Y-%m-%d %H:%M}{offset}] {author} (id:{message.id}): {body}"
     if message.reply:
         line += f"\n  reply to {message.reply.message_id}: {_quote(message.reply.text)}"
     return line

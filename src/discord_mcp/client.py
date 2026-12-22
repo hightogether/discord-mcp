@@ -10,12 +10,14 @@ import re
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from types import TracebackType
 from typing import Any, NoReturn, Self
 
 import discord
+from discord.http import Route
 from discord.utils import Headers, snowflake_time, time_snowflake
 
 from .config import Config
@@ -31,9 +33,16 @@ from .models import (
     Person,
     Reply,
     SearchResult,
+    Server,
+    ServerChannel,
+    ThreadList,
 )
 
 type PrivateChannel = discord.DMChannel | discord.GroupChannel
+type GuildChannel = (
+    discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread
+)
+type ReadableChannel = PrivateChannel | GuildChannel
 
 # At DEBUG level the library logs full responses, message text included.
 logging.getLogger("discord").setLevel(logging.WARNING)
@@ -47,7 +56,7 @@ _VERIFICATION_REQUIRED = 40002
 # The library waits out shorter rate limits by itself. It accepts no value below 30.
 _MAX_RATE_LIMIT_WAIT = 30.0
 
-_CHANNEL_CACHE_SECONDS = 60.0
+_CACHE_SECONDS = 60.0
 _PAGE_SIZE = 100
 MAX_MESSAGES = 500
 _SEARCH_PAGE_SIZE = 25
@@ -55,8 +64,11 @@ MAX_SEARCH_RESULTS = 100
 _MAX_SCANNED_MESSAGES = 1000
 # With the message itself, both sides fit in one page.
 MAX_AROUND = 49
+_THREAD_PAGE_SIZE = 25
+_MAX_THREADS = 100
 
 _USER_MENTION = re.compile(r"<@!?([0-9]{15,20})>")
+_PLACE_MENTION = re.compile(r"<(#|@&)([0-9]{15,20})>")
 _CUSTOM_EMOJI = re.compile(r"<a?(:\w+:)[0-9]{15,20}>")
 
 
@@ -70,6 +82,16 @@ class RequestRejectedError(ClientError):
 
 class AccessHaltedError(ClientError):
     """Discord rejected the session. No more requests are made until restart."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerDetails:
+    """A server with its readable channels, as seen by the owner."""
+
+    server: Server
+    channels: dict[str, ServerChannel]
+    roles: dict[str, str]
+    expires: float
 
 
 async def _skip_third_party_properties(*args: Any, **kwargs: Any) -> NoReturn:
@@ -97,6 +119,7 @@ class DiscordClient:
         self._halted: str | None = None
         self._channels: list[PrivateChannel] = []
         self._channels_expire = 0.0
+        self._servers: dict[str, _ServerDetails] = {}
 
     async def __aenter__(self) -> Self:
         return self
@@ -129,6 +152,63 @@ class DiscordClient:
             if any(wanted in _fold(name) for name in _searchable_names(channel))
         ]
 
+    async def list_servers(self) -> list[Server]:
+        """Return the servers the owner has joined, by name."""
+        budget = self._budget()
+        await self._ensure_login(budget)
+        guilds = await self._request(budget, lambda: self._discord.fetch_guilds(with_counts=False))
+        servers = [
+            Server(str(guild.id), guild.name)
+            for guild in guilds
+            if str(guild.id) not in self._exclude.server_ids
+        ]
+        return sorted(servers, key=lambda server: _fold(server.name or ""))
+
+    async def list_channels(self, server_id: str) -> list[ServerChannel]:
+        """Return the channels of a server that the owner can read, in Discord's order."""
+        return list((await self._server_details(server_id, self._budget())).channels.values())
+
+    async def list_threads(self, server_id: str, channel_id: str) -> ThreadList:
+        """Return the active threads of one channel."""
+        budget = self._budget()
+        details = await self._server_details(server_id, budget)
+        channel = details.channels.get(channel_id)
+        if channel is None:
+            raise ClientError("That is not a readable channel of this server.")
+
+        threads: list[ServerChannel] = []
+        partial_reason = None
+        offset = 0
+        has_more = True
+        while has_more and offset < _MAX_THREADS:
+            # The library has no method for this. Listing every active thread of a server
+            # at once is not possible with a user account.
+            params = {
+                "archived": "false",
+                "sort_by": "last_message_time",
+                "sort_order": "desc",
+                "limit": _THREAD_PAGE_SIZE,
+                "offset": offset,
+            }
+            route = Route("GET", "/channels/{channel_id}/threads/search", channel_id=channel_id)
+            send = partial(self._discord.http.request, route, params=params)
+            try:
+                data = await self._request(budget, send)
+            except ClientError as error:
+                if not offset:
+                    raise
+                partial_reason = str(error)
+                break
+            page = data["threads"]
+            threads += [
+                _to_thread(thread, details.server)
+                for thread in page
+                if not thread.get("thread_metadata", {}).get("archived")
+            ]
+            offset += len(page)
+            has_more = bool(data.get("has_more")) and bool(page)
+        return ThreadList(channel, tuple(threads), has_more, partial_reason)
+
     async def read_messages(
         self,
         channel_id: str,
@@ -136,7 +216,7 @@ class DiscordClient:
         before: datetime | int | None = None,
         limit: int = 100,
     ) -> Conversation:
-        """Read one page of a DM.
+        """Read one page of a DM, server channel or thread.
 
         Bounds are dates or message IDs. `after` includes messages sent at that date;
         `before`, and message IDs in general, are exclusive. With `after`, the page starts
@@ -146,7 +226,7 @@ class DiscordClient:
             raise ClientError(f"The limit must be between 1 and {MAX_MESSAGES}.")
         lower, upper = _resolve_bounds(after, before)
         budget = self._budget()
-        channel = await self._private_channel(channel_id, budget)
+        channel = await self._channel(channel_id, budget)
         forward = lower is not None
         cursor = lower if forward else upper
         found: list[discord.Message] = []
@@ -182,17 +262,14 @@ class DiscordClient:
         before: datetime | int | None = None,
         limit: int = 25,
     ) -> SearchResult:
-        """Find the newest messages in a DM that contain every word of the query.
+        """Find the newest messages in one channel that contain every word of the query.
 
         Bounds work as in read_messages. The author can be "me".
         """
-        if not 1 <= limit <= MAX_SEARCH_RESULTS:
-            raise ClientError(f"The limit must be between 1 and {MAX_SEARCH_RESULTS}.")
-        if author_id in self._exclude.user_ids:
-            raise ClientError("This user is excluded in the config.")
+        self._check_search(author_id, limit)
         lower, upper = _resolve_bounds(after, before)
         budget = self._budget()
-        channel = await self._private_channel(channel_id, budget)
+        channel = await self._channel(channel_id, budget)
         if author_id == "me":
             author_id = (await self._ensure_login(budget)).id
         try:
@@ -201,6 +278,31 @@ class DiscordClient:
             # Discord's own search is not available here, so look through the history.
             return await self._scan(channel, query, author_id, lower, upper, limit, budget)
 
+    async def search_server(
+        self,
+        server_id: str,
+        query: str,
+        author_id: str | None = None,
+        after: datetime | int | None = None,
+        before: datetime | int | None = None,
+        limit: int = 25,
+    ) -> SearchResult:
+        """Like search_messages, but across every readable channel of a server."""
+        self._check_search(author_id, limit)
+        self._check_server(server_id)
+        lower, upper = _resolve_bounds(after, before)
+        budget = self._budget()
+        account = await self._ensure_login(budget)
+        if author_id == "me":
+            author_id = account.id
+        server = Server(server_id, None)
+        try:
+            return await self._search(server, query, author_id, lower, upper, limit, budget)
+        except RequestRejectedError as error:
+            raise ClientError(
+                f"{error} The server could not be searched. Search one of its channels instead."
+            ) from None
+
     async def get_message_context(
         self, channel_id: str, message_id: str, around: int = 10
     ) -> Conversation:
@@ -208,7 +310,7 @@ class DiscordClient:
         if not 1 <= around <= MAX_AROUND:
             raise ClientError(f"`around` must be between 1 and {MAX_AROUND}.")
         budget = self._budget()
-        channel = await self._private_channel(channel_id, budget)
+        channel = await self._channel(channel_id, budget)
         target = int(message_id)
 
         async def send() -> list[discord.Message]:
@@ -218,16 +320,22 @@ class DiscordClient:
         found = await self._request(budget, send)
         message = discord.utils.get(found, id=target)
         if message is None:
-            raise ClientError("That message is not in this conversation. It may be deleted.")
+            raise ClientError("That message is not in this channel. It may be deleted.")
         if self._is_hidden(message):
             raise ClientError("That message is from a user excluded in the config.")
         return self._to_conversation(channel, found, forward=True)
 
     # Search
 
+    def _check_search(self, author_id: str | None, limit: int) -> None:
+        if not 1 <= limit <= MAX_SEARCH_RESULTS:
+            raise ClientError(f"The limit must be between 1 and {MAX_SEARCH_RESULTS}.")
+        if author_id in self._exclude.user_ids:
+            raise ClientError("This user is excluded in the config.")
+
     async def _search(
         self,
-        channel: PrivateChannel,
+        target: ReadableChannel | Server,
         query: str,
         author_id: str | None,
         lower: int | None,
@@ -240,6 +348,14 @@ class DiscordClient:
         total: int | None = None
         next_cursor = partial_reason = None
         cursor = upper
+        threads: dict[str, Any] = {}
+        # Server channels can only be searched through their server.
+        if isinstance(target, Server):
+            endpoint = partial(self._discord.http.search_guild, int(target.id))
+        elif isinstance(target, discord.DMChannel | discord.GroupChannel):
+            endpoint = partial(self._discord.http.search_channel, target.id)
+        else:
+            endpoint = partial(self._discord.http.search_guild, target.guild.id)
         while True:
             params: dict[str, Any] = {
                 "content": query,
@@ -251,8 +367,15 @@ class DiscordClient:
                 params["min_id"] = lower
             if cursor is not None:
                 params["max_id"] = cursor
+            if isinstance(target, Server):
+                # Without this, Discord silently leaves age-restricted channels out.
+                user = self._discord.user
+                if user is not None and user.nsfw_allowed is not None:
+                    params["include_nsfw"] = str(user.nsfw_allowed).lower()
+            elif not isinstance(target, discord.DMChannel | discord.GroupChannel):
+                params["channel_id"] = [target.id]
             # Not channel.search(), because it drops the total and the indexing notice.
-            send = partial(self._discord.http.search_channel, channel.id, params)
+            send = partial(endpoint, params)
             try:
                 data = await self._request(budget, send)
             except ClientError as error:
@@ -262,7 +385,16 @@ class DiscordClient:
                 break
 
             page = [
-                self._discord._connection.create_message(channel=channel, data=group[0])
+                self._discord._connection.create_message(
+                    channel=(
+                        self._discord.get_partial_messageable(
+                            int(group[0]["channel_id"]), guild_id=int(target.id)
+                        )
+                        if isinstance(target, Server)
+                        else target
+                    ),
+                    data=group[0],
+                )
                 for group in data["messages"]
                 if group
             ]
@@ -274,12 +406,14 @@ class DiscordClient:
                 if (cursor is None or message.id < cursor) and (lower is None or message.id > lower)
             ]
             page.sort(key=lambda message: message.id, reverse=True)
+            for thread in data.get("threads", []):
+                threads[str(thread["id"])] = thread
             matching = data["total_results"]
             if total is None:
                 total = matching
             if data.get("doing_deep_historical_index"):
                 partial_reason = (
-                    "Discord is still indexing this conversation. Some matches may be missing."
+                    "Discord is still indexing these messages. Some matches may be missing."
                 )
             if not page:
                 if matching > returned:
@@ -293,13 +427,59 @@ class DiscordClient:
             if len(found) >= limit:
                 next_cursor = cursor
                 break
-        return SearchResult(
-            self._to_conversation(channel, found, False, next_cursor, partial_reason), total=total
+        if isinstance(target, Server):
+            page_result = await self._to_server_page(
+                target, found, threads, next_cursor, partial_reason, budget
+            )
+        else:
+            page_result = self._to_conversation(target, found, False, next_cursor, partial_reason)
+        return SearchResult(page_result, total=total)
+
+    async def _to_server_page(
+        self,
+        server: Server,
+        found: list[discord.Message],
+        threads: dict[str, Any],
+        next_cursor: int | None,
+        partial_reason: str | None,
+        budget: RequestBudget,
+    ) -> Conversation:
+        """Add the server and channel names to the results of a server search."""
+        channels: dict[str, ServerChannel] = {}
+        try:
+            details = await self._server_details(server.id, budget)
+        except ClientError:
+            # The matches are still useful with channel IDs alone.
+            pass
+        else:
+            server, channels = details.server, dict(details.channels)
+        for id, thread in threads.items():
+            channels[id] = _to_thread(thread, server)
+
+        allowed = self._visible(found)
+        return Conversation(
+            channel=server,
+            messages=tuple(
+                self._to_message(
+                    message,
+                    [],
+                    channels.get(
+                        str(message.channel.id),
+                        ServerChannel(str(message.channel.id), None, None, server),
+                    ),
+                )
+                for message in allowed
+            ),
+            forward=False,
+            has_more=next_cursor is not None,
+            next_cursor=str(next_cursor) if next_cursor is not None else None,
+            partial_reason=partial_reason,
+            omitted=len(found) - len(allowed),
         )
 
     async def _scan(
         self,
-        channel: PrivateChannel,
+        channel: ReadableChannel,
         query: str,
         author_id: str | None,
         lower: int | None,
@@ -396,12 +576,55 @@ class DiscordClient:
                 for channel in channels
                 if isinstance(channel, discord.DMChannel | discord.GroupChannel)
             ]
-            self._channels_expire = time.monotonic() + _CHANNEL_CACHE_SECONDS
+            self._channels_expire = time.monotonic() + _CACHE_SECONDS
         return self._channels
 
-    async def _private_channel(self, channel_id: str, budget: RequestBudget) -> PrivateChannel:
-        """Find a DM by ID, refusing excluded ones."""
-        excluded = ClientError("This conversation is excluded in the config.")
+    def _check_server(self, server_id: str) -> None:
+        if server_id in self._exclude.server_ids:
+            raise ClientError("This server is excluded in the config.")
+
+    async def _server_details(self, server_id: str, budget: RequestBudget) -> _ServerDetails:
+        self._check_server(server_id)
+        account = await self._ensure_login(budget)
+        cached = self._servers.get(server_id)
+        if cached is not None and time.monotonic() < cached.expires:
+            return cached
+
+        guild = await self._request(
+            budget, lambda: self._discord.fetch_guild(int(server_id), with_counts=False)
+        )
+        # Discord also lists channels that the owner cannot open, so check the permissions.
+        me = await self._request(budget, lambda: guild.fetch_member(int(account.id)))
+        channels = await self._request(budget, guild.fetch_channels)
+        server = Server(server_id, guild.name)
+        categories = {
+            channel.id: channel
+            for channel in channels
+            if isinstance(channel, discord.CategoryChannel)
+        }
+
+        def order(channel: discord.abc.GuildChannel) -> tuple[int, int, int]:
+            category = categories.get(channel.category_id or 0)
+            return (category.position if category else -1, channel.position, channel.id)
+
+        details = _ServerDetails(
+            server=server,
+            channels={
+                str(channel.id): _to_server_channel(
+                    channel, server, categories.get(channel.category_id or 0)
+                )
+                for channel in sorted(channels, key=order)
+                if _can_read(channel, me)
+            },
+            roles={str(role.id): role.name for role in guild.roles},
+            expires=time.monotonic() + _CACHE_SECONDS,
+        )
+        self._servers[server_id] = details
+        return details
+
+    async def _channel(self, channel_id: str, budget: RequestBudget) -> ReadableChannel:
+        """Find a DM, server channel or thread by ID, refusing excluded ones."""
+        excluded = ClientError("This channel is excluded in the config.")
         if channel_id in self._exclude.dm_ids:
             raise excluded
         await self._ensure_login(budget)
@@ -412,15 +635,26 @@ class DiscordClient:
             channel = await self._request(
                 budget, lambda: self._discord.fetch_channel(int(channel_id))
             )
+        if isinstance(channel, discord.abc.GuildChannel | discord.Thread):
+            self._check_server(str(channel.guild.id))
+        if isinstance(channel, discord.ForumChannel):
+            raise ClientError(
+                "This is a forum, which only has threads. Read one of them by its own ID."
+            )
+        if isinstance(
+            channel,
+            discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread,
+        ):
+            return channel
         if not isinstance(channel, discord.DMChannel | discord.GroupChannel):
-            raise ClientError("Only DMs and group DMs can be read for now.")
+            raise ClientError("This channel has no messages to read.")
         if self._is_excluded(channel):
             raise excluded
         return channel
 
     async def _history_page(
         self,
-        channel: PrivateChannel,
+        channel: ReadableChannel,
         size: int,
         cursor: int | None,
         forward: bool,
@@ -449,22 +683,29 @@ class DiscordClient:
     def _is_hidden(self, message: discord.Message) -> bool:
         return str(message.author.id) in self._exclude.user_ids
 
+    def _visible(self, messages: list[discord.Message]) -> list[discord.Message]:
+        """Leave out messages from excluded users, and sort the rest by date."""
+        allowed = [message for message in messages if not self._is_hidden(message)]
+        return sorted(allowed, key=lambda message: message.id)
+
     def _to_conversation(
         self,
-        channel: PrivateChannel,
+        channel: ReadableChannel,
         messages: list[discord.Message],
         forward: bool,
         next_cursor: int | None = None,
         partial_reason: str | None = None,
     ) -> Conversation:
         """Convert messages in any order, leaving out those from excluded users."""
-        allowed = sorted(
-            (message for message in messages if not self._is_hidden(message)),
-            key=lambda message: message.id,
+        allowed = self._visible(messages)
+        people = (
+            _recipients(channel)
+            if isinstance(channel, discord.DMChannel | discord.GroupChannel)
+            else []
         )
         return Conversation(
-            channel=_to_direct_channel(channel),
-            messages=tuple(self._to_message(message, channel) for message in allowed),
+            channel=self._describe(channel),
+            messages=tuple(self._to_message(message, people) for message in allowed),
             forward=forward,
             has_more=next_cursor is not None,
             next_cursor=str(next_cursor) if next_cursor is not None else None,
@@ -472,8 +713,22 @@ class DiscordClient:
             omitted=len(messages) - len(allowed),
         )
 
-    def _to_message(self, message: discord.Message, channel: PrivateChannel) -> Message:
-        names = {user.id: user.display_name for user in _recipients(channel)}
+    def _describe(self, channel: ReadableChannel) -> DirectChannel | ServerChannel:
+        if isinstance(channel, discord.DMChannel | discord.GroupChannel):
+            return _to_direct_channel(channel)
+        # Use the server name if it is known, but do not spend requests on it.
+        server_id = str(channel.guild.id)
+        details = self._servers.get(server_id)
+        server = details.server if details else Server(server_id, None)
+        return _to_server_channel(channel, server)
+
+    def _to_message(
+        self,
+        message: discord.Message,
+        people: list[discord.User],
+        origin: ServerChannel | None = None,
+    ) -> Message:
+        names = {user.id: user.display_name for user in people}
         names |= {user.id: user.display_name for user in message.mentions}
         if self._discord.user is not None:
             names[self._discord.user.id] = self._discord.user.display_name
@@ -505,6 +760,7 @@ class DiscordClient:
             stickers=tuple(item.name for source in sources for item in source.stickers),
             poll=message.poll.question if message.poll else None,
             system_event=message.type.name if message.is_system() else None,
+            channel=origin,
         )
 
     def _to_reply(self, message: discord.Message, names: dict[int, str]) -> Reply | None:
@@ -519,14 +775,24 @@ class DiscordClient:
         return Reply(str(reference.message_id), text)
 
     def _readable(self, content: str, names: dict[int, str]) -> str:
-        """Replace user mentions and custom emoji codes with names."""
+        """Replace mentions and custom emoji codes with names."""
 
         def mention(match: re.Match[str]) -> str:
             if match[1] in self._exclude.user_ids:
                 return "@[excluded user]"
             return f"@{names.get(int(match[1]), f'[unknown user {match[1]}]')}"
 
-        return _CUSTOM_EMOJI.sub(r"\1", _USER_MENTION.sub(mention, content))
+        def place(match: re.Match[str]) -> str:
+            """Name a channel or role, if its server has been fetched already."""
+            for details in self._servers.values():
+                if match[1] == "#" and match[2] in details.channels:
+                    return f"#{details.channels[match[2]].name}"
+                if match[1] == "@&" and match[2] in details.roles:
+                    return f"@{details.roles[match[2]]}"
+            return f"[{'channel' if match[1] == '#' else 'role'} {match[2]}]"
+
+        content = _PLACE_MENTION.sub(place, _USER_MENTION.sub(mention, content))
+        return _CUSTOM_EMOJI.sub(r"\1", content)
 
     # Errors
 
@@ -584,6 +850,42 @@ def _to_direct_channel(channel: PrivateChannel) -> DirectChannel:
         name=channel.name if isinstance(channel, discord.GroupChannel) else None,
         participants=tuple(_to_person(user) for user in _recipients(channel)),
         last_activity=snowflake_time(last) if last else None,
+    )
+
+
+def _can_read(channel: discord.abc.GuildChannel, me: discord.Member) -> bool:
+    if isinstance(channel, discord.CategoryChannel | discord.DirectoryChannel):
+        return False
+    allowed = channel.permissions_for(me)
+    if isinstance(channel, discord.VoiceChannel | discord.StageChannel) and not allowed.connect:
+        return False
+    return allowed.view_channel and allowed.read_message_history
+
+
+def _to_server_channel(
+    channel: discord.abc.GuildChannel | discord.Thread,
+    server: Server,
+    category: discord.CategoryChannel | None = None,
+) -> ServerChannel:
+    last = getattr(channel, "last_message_id", None)
+    return ServerChannel(
+        id=str(channel.id),
+        name=channel.name,
+        kind=channel.type.name,
+        server=server,
+        category=category.name if category else None,
+        last_activity=snowflake_time(last) if last else None,
+    )
+
+
+def _to_thread(data: dict[str, Any], server: Server) -> ServerChannel:
+    last = data.get("last_message_id")
+    return ServerChannel(
+        id=data["id"],
+        name=data["name"],
+        kind=discord.ChannelType(data["type"]).name,
+        server=server,
+        last_activity=snowflake_time(int(last)) if last else None,
     )
 
 

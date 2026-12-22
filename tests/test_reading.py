@@ -15,7 +15,11 @@ from discord_mcp.client import AccessHaltedError, ClientError, DiscordClient
 from discord_mcp.config import Config, Exclusions, Limits
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
-DM, GROUP, SERVER_CHANNEL = 100000000000000001, 100000000000000002, 100000000000000003
+DM, GROUP = 100000000000000001, 100000000000000002
+SERVER, STAFF = 300000000000000001, 300000000000000002
+GENERAL, SECRET, STAFF_ONLY = 400000000000000001, 400000000000000002, 400000000000000003
+FORUM, CATEGORY, VOICE = 400000000000000004, 400000000000000005, 400000000000000006
+THREAD = 500000000000000001
 ME, ALEX, JOSE = 200000000000000001, 200000000000000002, 200000000000000003
 
 
@@ -56,6 +60,56 @@ def message(index: int, author: int = ALEX, **changes: Any) -> dict[str, Any]:
     } | changes
 
 
+def role(id: int, name: str, *allowed: str) -> dict[str, Any]:
+    permissions = discord.Permissions(**dict.fromkeys(allowed, True))
+    return {"id": str(id), "name": name, "permissions": str(permissions.value), "position": 0} | {
+        "color": 0,
+        "hoist": False,
+        "managed": False,
+        "mentionable": False,
+    }
+
+
+def server_channel(id: int, name: str, type: int = 0, **changes: Any) -> dict[str, Any]:
+    return {
+        "id": str(id),
+        "type": type,
+        "guild_id": str(SERVER),
+        "name": name,
+        "position": 0,
+        "parent_id": None,
+        "permission_overwrites": [],
+        "bitrate": 64000,
+        "user_limit": 0,
+    } | changes
+
+
+def thread(id: int, name: str, archived: bool = False) -> dict[str, Any]:
+    return {
+        "id": str(id),
+        "type": 11,
+        "guild_id": str(SERVER),
+        "parent_id": str(GENERAL),
+        "owner_id": str(ALEX),
+        "name": name,
+        "last_message_id": str(message_id(5)),
+        "message_count": 1,
+        "member_count": 1,
+        "rate_limit_per_user": 0,
+        "thread_metadata": {
+            "archived": archived,
+            "auto_archive_duration": 1440,
+            "archive_timestamp": START.isoformat(),
+            "locked": False,
+        },
+    }
+
+
+VIEW = str(discord.Permissions(view_channel=True).value)
+HIDDEN = {"id": str(SERVER), "type": 0, "allow": "0", "deny": VIEW}
+FOR_STAFF = {"id": str(STAFF), "type": 0, "allow": VIEW, "deny": "0"}
+
+
 class FakeDiscord:
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
@@ -64,6 +118,18 @@ class FakeDiscord:
         self.search_error: int | None = None
         self.search_extra: dict[str, Any] = {}
         self.unreturned_matches = 0
+        self.params: dict[str, Any] = {}
+        self.member_error = False
+        self.thread_error = False
+        self.threads = [thread(THREAD, "plans")]
+        self.server_channels = [
+            server_channel(GENERAL, "general", parent_id=str(CATEGORY), position=1),
+            server_channel(SECRET, "secret", permission_overwrites=[HIDDEN]),
+            server_channel(STAFF_ONLY, "staff", permission_overwrites=[HIDDEN, FOR_STAFF]),
+            server_channel(FORUM, "help", type=15, parent_id=str(CATEGORY)),
+            server_channel(CATEGORY, "Main", type=4),
+            server_channel(VOICE, "Lounge", type=2),
+        ]
         self.channels = [
             {"id": str(DM), "type": 1, "recipients": [USERS[ALEX]], "last_message_id": "5"},
             {
@@ -83,25 +149,48 @@ class FakeDiscord:
             raise discord.HTTPException(SimpleNamespace(status=401, reason="x"), "x")
         if path == "/users/@me":
             return USERS[ME]
+        if path == "/users/@me/guilds":
+            return [{"id": str(SERVER), "name": "Club"}, {"id": "9", "name": "Attic"}]
+        if path == f"/guilds/{SERVER}":
+            return {
+                "id": str(SERVER),
+                "name": "Club",
+                "owner_id": str(ALEX),
+                "roles": [
+                    role(SERVER, "@everyone", "view_channel", "read_message_history"),
+                    role(STAFF, "staff"),
+                ],
+                "emojis": [],
+                "features": [],
+            }
+        if path == f"/guilds/{SERVER}/members/{ME}":
+            if self.member_error:
+                response: Any = SimpleNamespace(status=403, reason="x")
+                raise discord.Forbidden(response, "x")
+            return {"user": USERS[ME], "roles": [str(STAFF)], "joined_at": START.isoformat()} | {
+                "flags": 0
+            }
+        if path == f"/guilds/{SERVER}/channels":
+            return self.server_channels
+        if path.endswith("/threads/search"):
+            if self.thread_error:
+                response = SimpleNamespace(status=403, reason="x")
+                raise discord.Forbidden(response, "x")
+            self.params = kwargs["params"]
+            offset = self.params["offset"]
+            page = self.threads[offset : offset + self.params["limit"]]
+            return {"threads": page, "has_more": offset + len(page) < len(self.threads)}
         if path == "/users/@me/channels":
             return self.channels
         if path.endswith("/messages/search"):
             if self.search_error is not None:
-                response: Any = SimpleNamespace(status=self.search_error, reason="x")
+                response = SimpleNamespace(status=self.search_error, reason="x")
                 raise discord.HTTPException(response, "x")
-            return self._search(kwargs["params"])
+            self.params = dict(kwargs["params"])
+            return self._search(self.params)
         if path.endswith("/messages"):
             return self._history(kwargs["params"])
-        if path == f"/channels/{SERVER_CHANNEL}":
-            return {
-                "id": str(SERVER_CHANNEL),
-                "type": 0,
-                "guild_id": "300000000000000001",
-                "name": "general",
-                "position": 0,
-                "permission_overwrites": [],
-            }
-        for channel in self.channels:
+        for channel in [*self.channels, *self.server_channels, *self.threads]:
             if path == f"/channels/{channel['id']}":
                 return channel
         raise AssertionError(f"Unexpected request: {path}")
@@ -329,9 +418,7 @@ def test_message_details(api: FakeDiscord) -> None:
     assert forward.attachments[0].name == "map.png"
 
 
-def test_server_channels_and_reversed_ranges_are_refused(api: FakeDiscord) -> None:
-    with pytest.raises(ClientError, match="Only DMs"):
-        use(lambda client: client.read_messages(str(SERVER_CHANNEL)))
+def test_reversed_ranges_are_refused(api: FakeDiscord) -> None:
     with pytest.raises(ClientError, match="earlier"):
         use(
             lambda client: client.read_messages(
