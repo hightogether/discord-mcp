@@ -10,7 +10,14 @@ import pytest
 from mcp import Client
 
 from discord_mcp.client import ClientError
-from discord_mcp.models import Conversation, DirectChannel, Message, Person
+from discord_mcp.models import (
+    Conversation,
+    DirectChannel,
+    HistoryScan,
+    Message,
+    Person,
+    SearchResult,
+)
 from discord_mcp.server import create_server
 
 CHANNEL_ID = "100000000000000001"
@@ -23,6 +30,7 @@ class FakeDiscordClient:
     def __init__(self) -> None:
         self.channels = [CHANNEL, CHANNEL]
         self.conversation = Conversation(CHANNEL, (MESSAGE,), forward=True)
+        self.result = SearchResult(self.conversation, total=1)
         self.error: Exception | None = None
         self.arguments: dict[str, Any] = {}
 
@@ -44,6 +52,15 @@ class FakeDiscordClient:
             raise self.error
         return self.conversation
 
+    async def search_messages(self, channel_id: str, query: str, **arguments: Any) -> SearchResult:
+        self.arguments = arguments
+        return self.result
+
+    async def get_message_context(
+        self, channel_id: str, message_id: str, around: int
+    ) -> Conversation:
+        return self.conversation
+
 
 def call(fake: FakeDiscordClient, tool: str, **arguments: Any) -> tuple[bool, str]:
     async def run() -> tuple[bool, str]:
@@ -61,7 +78,13 @@ def test_the_registered_tools_are_read_only() -> None:
             return (await client.list_tools()).tools
 
     tools = asyncio.run(run())
-    assert {tool.name for tool in tools} == {"list_dms", "find_dm", "read_messages"}
+    assert {tool.name for tool in tools} == {
+        "list_dms",
+        "find_dm",
+        "read_messages",
+        "search_messages",
+        "get_message_context",
+    }
     assert all(tool.annotations and tool.annotations.read_only_hint for tool in tools)
 
 
@@ -97,6 +120,44 @@ def test_an_empty_result_says_what_was_searched() -> None:
     fake.conversation = Conversation(CHANNEL, (), forward=True)
     _, text = call(fake, "read_messages", channel_id=CHANNEL_ID, after="2026-12-20")
     assert "No messages to show for after=2026-12-20, before=any (Europe/Madrid)" in text
+
+
+def test_search_results_have_links_and_say_how_they_were_found() -> None:
+    fake = FakeDiscordClient()
+    arguments = {"channel_id": CHANNEL_ID, "query": "text", "author_id": "me"}
+    _, text = call(fake, "search_messages", **arguments)
+    assert "Discord search, which reported 1 matches in total" in text
+    assert "Searched: author=me, after=any, before=any (Europe/Madrid)" in text
+    assert f"https://discord.com/channels/@me/{CHANNEL_ID}/9" in text
+
+
+def test_a_partial_scan_says_how_far_back_it_looked() -> None:
+    fake = FakeDiscordClient()
+    page = Conversation(CHANNEL, (), False, True, "9", partial_reason="Stopped early.")
+    fake.result = SearchResult(
+        page, scan=HistoryScan(700, datetime(2026, 11, 1, tzinfo=UTC), complete=False)
+    )
+    _, text = call(fake, "search_messages", channel_id=CHANNEL_ID, query="text")
+    assert "No matches to show." in text
+    assert "700 messages, back to 2026-11-01 01:00+01:00" in text
+    assert "only part of the range" in text
+    assert "PARTIAL RESULT: Stopped early." in text
+
+
+def test_context_marks_the_message() -> None:
+    fake = FakeDiscordClient()
+    target = "300000000000000001"
+    fake.conversation = Conversation(
+        CHANNEL,
+        tuple(
+            Message(id, ALEX, False, datetime(2026, 12, 20, tzinfo=UTC), "hi")
+            for id in ("200000000000000001", target)
+        ),
+        forward=True,
+    )
+    _, text = call(fake, "get_message_context", channel_id=CHANNEL_ID, message_id=target)
+    assert "Messages before: 1. Messages after: 0." in text
+    assert f">> [2026-12-20 01:00] Alex (id:{target})" in text
 
 
 @pytest.mark.parametrize(

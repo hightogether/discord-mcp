@@ -11,6 +11,7 @@ import time
 import unicodedata
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from functools import partial
 from types import TracebackType
 from typing import Any, NoReturn, Self
 
@@ -25,9 +26,11 @@ from .models import (
     Conversation,
     DirectChannel,
     Embed,
+    HistoryScan,
     Message,
     Person,
     Reply,
+    SearchResult,
 )
 
 type PrivateChannel = discord.DMChannel | discord.GroupChannel
@@ -47,6 +50,11 @@ _MAX_RATE_LIMIT_WAIT = 30.0
 _CHANNEL_CACHE_SECONDS = 60.0
 _PAGE_SIZE = 100
 MAX_MESSAGES = 500
+_SEARCH_PAGE_SIZE = 25
+MAX_SEARCH_RESULTS = 100
+_MAX_SCANNED_MESSAGES = 1000
+# With the message itself, both sides fit in one page.
+MAX_AROUND = 49
 
 _USER_MENTION = re.compile(r"<@!?([0-9]{15,20})>")
 _CUSTOM_EMOJI = re.compile(r"<a?(:\w+:)[0-9]{15,20}>")
@@ -54,6 +62,10 @@ _CUSTOM_EMOJI = re.compile(r"<a?(:\w+:)[0-9]{15,20}>")
 
 class ClientError(Exception):
     """A Discord request failed. The message is safe to show to the user."""
+
+
+class RequestRejectedError(ClientError):
+    """Discord answered with an error other than a rate limit."""
 
 
 class AccessHaltedError(ClientError):
@@ -132,14 +144,7 @@ class DiscordClient:
         """
         if not 1 <= limit <= MAX_MESSAGES:
             raise ClientError(f"The limit must be between 1 and {MAX_MESSAGES}.")
-        # An ID just below the first possible one at that date makes the date inclusive.
-        lower = _to_snowflake(after) - 1 if isinstance(after, datetime) else after
-        upper = _to_snowflake(before) if isinstance(before, datetime) else before
-        if lower is not None:
-            lower = max(lower, 0)
-            if upper is not None and lower + 1 >= upper:
-                raise ClientError("`after` must be earlier than `before`.")
-
+        lower, upper = _resolve_bounds(after, before)
         budget = self._budget()
         channel = await self._private_channel(channel_id, budget)
         forward = lower is not None
@@ -165,17 +170,186 @@ class DiscordClient:
 
         has_more = len(found) > limit or partial_reason is not None
         found = found[:limit]
-        next_cursor = str(found[-1].id) if has_more else None
-        found.sort(key=lambda message: message.id)
-        allowed = [m for m in found if str(m.author.id) not in self._exclude.user_ids]
-        return Conversation(
-            channel=_to_direct_channel(channel),
-            messages=tuple(self._to_message(message, channel) for message in allowed),
-            forward=forward,
-            has_more=has_more,
-            next_cursor=next_cursor,
-            partial_reason=partial_reason,
-            omitted=len(found) - len(allowed),
+        next_cursor = found[-1].id if has_more else None
+        return self._to_conversation(channel, found, forward, next_cursor, partial_reason)
+
+    async def search_messages(
+        self,
+        channel_id: str,
+        query: str,
+        author_id: str | None = None,
+        after: datetime | int | None = None,
+        before: datetime | int | None = None,
+        limit: int = 25,
+    ) -> SearchResult:
+        """Find the newest messages in a DM that contain every word of the query.
+
+        Bounds work as in read_messages. The author can be "me".
+        """
+        if not 1 <= limit <= MAX_SEARCH_RESULTS:
+            raise ClientError(f"The limit must be between 1 and {MAX_SEARCH_RESULTS}.")
+        if author_id in self._exclude.user_ids:
+            raise ClientError("This user is excluded in the config.")
+        lower, upper = _resolve_bounds(after, before)
+        budget = self._budget()
+        channel = await self._private_channel(channel_id, budget)
+        if author_id == "me":
+            author_id = (await self._ensure_login(budget)).id
+        try:
+            return await self._search(channel, query, author_id, lower, upper, limit, budget)
+        except RequestRejectedError:
+            # Discord's own search is not available here, so look through the history.
+            return await self._scan(channel, query, author_id, lower, upper, limit, budget)
+
+    async def get_message_context(
+        self, channel_id: str, message_id: str, around: int = 10
+    ) -> Conversation:
+        """Read a message with up to `around` messages on each side."""
+        if not 1 <= around <= MAX_AROUND:
+            raise ClientError(f"`around` must be between 1 and {MAX_AROUND}.")
+        budget = self._budget()
+        channel = await self._private_channel(channel_id, budget)
+        target = int(message_id)
+
+        async def send() -> list[discord.Message]:
+            history = channel.history(limit=2 * around + 1, around=discord.Object(target))
+            return [message async for message in history]
+
+        found = await self._request(budget, send)
+        message = discord.utils.get(found, id=target)
+        if message is None:
+            raise ClientError("That message is not in this conversation. It may be deleted.")
+        if self._is_hidden(message):
+            raise ClientError("That message is from a user excluded in the config.")
+        return self._to_conversation(channel, found, forward=True)
+
+    # Search
+
+    async def _search(
+        self,
+        channel: PrivateChannel,
+        query: str,
+        author_id: str | None,
+        lower: int | None,
+        upper: int | None,
+        limit: int,
+        budget: RequestBudget,
+    ) -> SearchResult:
+        """Use Discord's own search, newest matches first."""
+        found: list[discord.Message] = []
+        total: int | None = None
+        next_cursor = partial_reason = None
+        cursor = upper
+        while True:
+            params: dict[str, Any] = {
+                "content": query,
+                "limit": min(_SEARCH_PAGE_SIZE, limit - len(found)),
+            }
+            if author_id is not None:
+                params["author_id"] = [author_id]
+            if lower is not None:
+                params["min_id"] = lower
+            if cursor is not None:
+                params["max_id"] = cursor
+            # Not channel.search(), because it drops the total and the indexing notice.
+            send = partial(self._discord.http.search_channel, channel.id, params)
+            try:
+                data = await self._request(budget, send)
+            except ClientError as error:
+                if not found:
+                    raise
+                next_cursor, partial_reason = cursor, str(error)
+                break
+
+            page = [
+                self._discord._connection.create_message(channel=channel, data=group[0])
+                for group in data["messages"]
+                if group
+            ]
+            returned = len(page)
+            # Guard against bounds being inclusive, which would repeat a message on each page.
+            page = [
+                message
+                for message in page
+                if (cursor is None or message.id < cursor) and (lower is None or message.id > lower)
+            ]
+            page.sort(key=lambda message: message.id, reverse=True)
+            matching = data["total_results"]
+            if total is None:
+                total = matching
+            if data.get("doing_deep_historical_index"):
+                partial_reason = (
+                    "Discord is still indexing this conversation. Some matches may be missing."
+                )
+            if not page:
+                if matching > returned:
+                    next_cursor = cursor
+                    partial_reason = "Discord reported more matches but did not return them."
+                break
+            found.extend(page)
+            cursor = page[-1].id
+            if returned >= matching:
+                break
+            if len(found) >= limit:
+                next_cursor = cursor
+                break
+        return SearchResult(
+            self._to_conversation(channel, found, False, next_cursor, partial_reason), total=total
+        )
+
+    async def _scan(
+        self,
+        channel: PrivateChannel,
+        query: str,
+        author_id: str | None,
+        lower: int | None,
+        upper: int | None,
+        limit: int,
+        budget: RequestBudget,
+    ) -> SearchResult:
+        """Search by reading the history backwards, up to a fixed number of messages."""
+        words = _fold(query).split()
+        found: list[discord.Message] = []
+        scanned = 0
+        cursor = upper
+        complete = False
+        partial_reason = None
+        while not complete and partial_reason is None and len(found) < limit:
+            if scanned >= _MAX_SCANNED_MESSAGES:
+                partial_reason = f"Stopped after reading {scanned} messages."
+                break
+            try:
+                page = await self._history_page(channel, _PAGE_SIZE, cursor, False, budget)
+            except ClientError as error:
+                if not scanned:
+                    raise
+                partial_reason = str(error)
+                break
+            complete = len(page) < _PAGE_SIZE
+            for message in page:
+                if lower is not None and message.id <= lower:
+                    complete = True
+                    break
+                if len(found) == limit:
+                    complete = False
+                    break
+                scanned += 1
+                cursor = message.id
+                if author_id is not None and str(message.author.id) != author_id:
+                    continue
+                parts = [message.content, *(item.content for item in message.message_snapshots)]
+                text = _fold("\n".join(parts))
+                if all(word in text for word in words):
+                    found.append(message)
+        return SearchResult(
+            self._to_conversation(
+                channel, found, False, None if complete else cursor, partial_reason
+            ),
+            scan=HistoryScan(
+                messages=scanned,
+                back_to=snowflake_time(cursor) if scanned and cursor else None,
+                complete=complete,
+            ),
         )
 
     # Requests
@@ -272,6 +446,32 @@ class DiscordClient:
             str(user.id) in self._exclude.user_ids for user in _recipients(channel)
         )
 
+    def _is_hidden(self, message: discord.Message) -> bool:
+        return str(message.author.id) in self._exclude.user_ids
+
+    def _to_conversation(
+        self,
+        channel: PrivateChannel,
+        messages: list[discord.Message],
+        forward: bool,
+        next_cursor: int | None = None,
+        partial_reason: str | None = None,
+    ) -> Conversation:
+        """Convert messages in any order, leaving out those from excluded users."""
+        allowed = sorted(
+            (message for message in messages if not self._is_hidden(message)),
+            key=lambda message: message.id,
+        )
+        return Conversation(
+            channel=_to_direct_channel(channel),
+            messages=tuple(self._to_message(message, channel) for message in allowed),
+            forward=forward,
+            has_more=next_cursor is not None,
+            next_cursor=str(next_cursor) if next_cursor is not None else None,
+            partial_reason=partial_reason,
+            omitted=len(messages) - len(allowed),
+        )
+
     def _to_message(self, message: discord.Message, channel: PrivateChannel) -> Message:
         names = {user.id: user.display_name for user in _recipients(channel)}
         names |= {user.id: user.display_name for user in message.mentions}
@@ -313,10 +513,7 @@ class DiscordClient:
             return None
         original = reference.resolved
         text = None
-        if (
-            isinstance(original, discord.Message)
-            and str(original.author.id) not in self._exclude.user_ids
-        ):
+        if isinstance(original, discord.Message) and not self._is_hidden(original):
             names = names | {user.id: user.display_name for user in original.mentions}
             text = self._readable(original.content, names)
         return Reply(str(reference.message_id), text)
@@ -346,11 +543,13 @@ class DiscordClient:
         if isinstance(error, discord.HTTPException):
             if error.code == _VERIFICATION_REQUIRED:
                 return self._halt("Discord asked to verify the account.")
+            if error.status == 429:
+                return ClientError("Discord is limiting requests (429). Try again later.")
             if error.status == 403:
-                return ClientError("Discord denied access (403).")
+                return RequestRejectedError("Discord denied access (403).")
             if error.status == 404:
-                return ClientError("Not found on Discord (404).")
-            return ClientError(f"Discord returned an error ({error.status}).")
+                return RequestRejectedError("Not found on Discord (404).")
+            return RequestRejectedError(f"Discord returned an error ({error.status}).")
         if isinstance(error, discord.RateLimited):
             return ClientError(
                 f"Discord is limiting requests. Try again in {error.retry_after:.0f} seconds."
@@ -403,3 +602,17 @@ def _fold(text: str) -> str:
 
 def _to_snowflake(moment: datetime) -> int:
     return max(time_snowflake(moment), 0)
+
+
+def _resolve_bounds(
+    after: datetime | int | None, before: datetime | int | None
+) -> tuple[int | None, int | None]:
+    """Turn the bounds into message IDs, both exclusive."""
+    # An ID just below the first possible one at that date makes the date inclusive.
+    lower = _to_snowflake(after) - 1 if isinstance(after, datetime) else after
+    upper = _to_snowflake(before) if isinstance(before, datetime) else before
+    if lower is not None:
+        lower = max(lower, 0)
+        if upper is not None and lower + 1 >= upper:
+            raise ClientError("`after` must be earlier than `before`.")
+    return lower, upper

@@ -81,3 +81,23 @@ class Conversation:
     partial_reason: str | None = None
     # Messages left out because their author is excluded in the config.
     omitted: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryScan:
+    """How far a search went when it had to read the history itself."""
+
+    messages: int
+    back_to: datetime | None
+    # Whether every message in the requested range was read.
+    complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    """The newest matches, in chronological order."""
+
+    page: Conversation
+    # Matches reported by Discord. None when the history was scanned instead.
+    total: int | None = None
+    scan: HistoryScan | None = None

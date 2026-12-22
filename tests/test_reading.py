@@ -61,6 +61,9 @@ class FakeDiscord:
         self.messages: list[dict[str, Any]] = []
         self.requests: list[str] = []
         self.fail_after: int | None = None
+        self.search_error: int | None = None
+        self.search_extra: dict[str, Any] = {}
+        self.unreturned_matches = 0
         self.channels = [
             {"id": str(DM), "type": 1, "recipients": [USERS[ALEX]], "last_message_id": "5"},
             {
@@ -82,6 +85,11 @@ class FakeDiscord:
             return USERS[ME]
         if path == "/users/@me/channels":
             return self.channels
+        if path.endswith("/messages/search"):
+            if self.search_error is not None:
+                response: Any = SimpleNamespace(status=self.search_error, reason="x")
+                raise discord.HTTPException(response, "x")
+            return self._search(kwargs["params"])
         if path.endswith("/messages"):
             return self._history(kwargs["params"])
         if path == f"/channels/{SERVER_CHANNEL}":
@@ -101,12 +109,31 @@ class FakeDiscord:
     def _history(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         """Like Discord: newest first, and `after` returns the ones closest to it."""
         ordered = sorted(self.messages, key=lambda item: int(item["id"]))
+        if "around" in params:
+            target, side = int(params["around"]), params["limit"] // 2
+            older = [item for item in ordered if int(item["id"]) < target][-side:]
+            newer = [item for item in ordered if int(item["id"]) >= target][: side + 1]
+            return (older + newer)[::-1]
         if "after" in params:
             later = [item for item in ordered if int(item["id"]) > int(params["after"])]
             return later[: params["limit"]][::-1]
         if "before" in params:
             ordered = [item for item in ordered if int(item["id"]) < int(params["before"])]
         return ordered[-params["limit"] :][::-1]
+
+    def _search(self, params: dict[str, Any]) -> dict[str, Any]:
+        matches = [
+            item
+            for item in sorted(self.messages, key=lambda item: -int(item["id"]))
+            if params["content"].casefold() in item["content"].casefold()
+            and item["author"]["id"] in params.get("author_id", [item["author"]["id"]])
+            and int(params.get("min_id", 0)) < int(item["id"])
+            and int(item["id"]) < int(params.get("max_id", 2**63))
+        ]
+        return {
+            "total_results": len(matches) + self.unreturned_matches,
+            "messages": [[item] for item in matches[: params["limit"]]],
+        } | self.search_extra
 
 
 @pytest.fixture

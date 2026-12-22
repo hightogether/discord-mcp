@@ -41,8 +41,17 @@ def _render_channel(channel: DirectChannel, timezone: tzinfo) -> str:
     return f"- {kind}{name} | channel {channel.id} | with {people} | last activity {activity}"
 
 
-def render_transcript(conversation: Conversation, timezone: tzinfo) -> str:
-    """Render the messages, which must be in chronological order."""
+def render_transcript(
+    conversation: Conversation,
+    timezone: tzinfo,
+    *,
+    links: bool = False,
+    highlight: str | None = None,
+) -> str:
+    """Render the messages, which must be in chronological order.
+
+    Optionally add a link to each one, and mark the one with the highlighted ID.
+    """
     channel = conversation.channel
     title = f"# {_channel_title(channel)} (channel {channel.id})"
     messages = conversation.messages
@@ -61,6 +70,11 @@ def render_transcript(conversation: Conversation, timezone: tzinfo) -> str:
         _render_message(message, names, moment, show_offset=len(offsets) > 1)
         for message, moment in zip(messages, times, strict=True)
     ]
+    for index, message in enumerate(messages):
+        if message.id == highlight:
+            lines[index] = f">> {lines[index]}"
+        if links:
+            lines[index] += f"\n  https://discord.com/channels/@me/{channel.id}/{message.id}"
     return "\n".join([title, header, "", *lines])
 
 

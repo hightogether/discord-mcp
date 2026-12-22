@@ -59,6 +59,17 @@ def test_transcript_matches_the_documented_format() -> None:
     )
 
 
+def test_links_and_highlight() -> None:
+    channel = DirectChannel("123", False, None, (ALEX,), None)
+    moment = datetime(2026, 12, 20, tzinfo=UTC)
+    conversation = Conversation(channel, (message("1", moment), message("2", moment)), True)
+    text = render_transcript(conversation, MADRID, links=True, highlight="2")
+    assert (
+        "\n[2026-12-20 01:00] Alex (id:1): hi\n  https://discord.com/channels/@me/123/1\n" in text
+    )
+    assert "\n>> [2026-12-20 01:00] Alex (id:2)" in text
+
+
 def test_clock_changes_show_the_offset_on_each_line() -> None:
     text = render(
         message("1", datetime(2026, 10, 25, 0, 30, tzinfo=UTC)),
