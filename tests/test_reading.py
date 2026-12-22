@@ -428,6 +428,82 @@ def test_message_details(api: FakeDiscord) -> None:
     assert forward.attachments[0].name == "map.png"
 
 
+def test_reactions_edits_embeds_and_polls_need_no_extra_requests(api: FakeDiscord) -> None:
+    def poll(**changes: Any) -> dict[str, Any]:
+        yes = {"text": "Yes", "emoji": {"id": None, "name": "🍕"}}
+        return {
+            "question": {"text": "Pizza?"},
+            "answers": [
+                {"answer_id": 1, "poll_media": yes},
+                {"answer_id": 2, "poll_media": {"text": "No"}},
+            ],
+            "expiry": (START + timedelta(days=9)).isoformat(),
+            "allow_multiselect": False,
+            "layout_type": 1,
+        } | changes
+
+    counts = [{"id": 1, "count": 3, "me_voted": True}]
+    result = {
+        "poll_question_text": "Pizza?",
+        "victor_answer_id": "1",
+        "victor_answer_text": "Yes",
+        "victor_answer_votes": "3",
+        "total_votes": "4",
+    }
+    finished = message(3, poll=poll(results={"is_finalized": True, "answer_counts": counts}))
+    api.messages = [
+        message(
+            1,
+            edited_timestamp=START.isoformat(),
+            reactions=[
+                {"emoji": {"id": None, "name": "👍"}, "count": 3, "me": False},
+                {"emoji": {"id": str(DM), "name": "wave"}, "count": 2, "me": True},
+                {"emoji": {"id": str(DM), "name": None}, "count": 1, "me": False},
+            ],
+            embeds=[
+                {
+                    "type": "rich",
+                    "title": "News",
+                    "description": f"by <@{ALEX}> and <@{JOSE}>",
+                    "url": "https://example.com",
+                }
+            ],
+            mentions=[USERS[ALEX]],
+        ),
+        message(2, poll=poll()),
+        finished,
+        message(
+            4,
+            type=46,
+            embeds=[
+                {
+                    "type": "poll_result",
+                    "fields": [{"name": k, "value": v, "inline": False} for k, v in result.items()],
+                }
+            ],
+            message_reference={"message_id": finished["id"], "channel_id": str(DM)},
+            referenced_message=finished,
+        ),
+    ]
+    first, unknown, final, notice = use(
+        lambda client: client.read_messages(str(DM)), Exclusions(user_ids=frozenset({str(JOSE)}))
+    ).messages
+    assert first.edited and not unknown.edited
+    assert [(r.emoji, r.count) for r in first.reactions] == [
+        ("👍", 3),
+        (":wave:", 2),
+        ("[deleted emoji]", 1),
+    ]
+    assert first.embeds[0].description == "by @Alex and @[excluded user]"
+    assert first.embeds[0].url == "https://example.com"
+    assert unknown.poll is not None and final.poll is not None
+    assert [(a.text, a.votes) for a in unknown.poll.answers] == [("🍕 Yes", None), ("No", None)]
+    assert [a.votes for a in final.poll.answers] == [3, 0] and final.poll.final
+    assert notice.embeds[0].title == "Pizza?"
+    assert notice.embeds[0].description == "winner: Yes, votes: 3 of 4"
+    assert api.requests[-1].endswith("/messages") and len(api.requests) == 3
+
+
 def test_reversed_ranges_are_refused(api: FakeDiscord) -> None:
     with pytest.raises(ClientError, match="earlier"):
         use(

@@ -164,6 +164,7 @@ def test_search_results_have_links_and_say_how_they_were_found() -> None:
     arguments = {"channel_id": CHANNEL_ID, "query": "text", "author_id": "me"}
     _, text = call(fake, "search_messages", **arguments)
     assert "Discord search, which reported 1 matches in total" in text
+    assert "leaves reactions out" in text
     assert "Searched: with the query, author=me, after=any, before=any (Europe/Madrid)" in text
     assert f"https://discord.com/channels/@me/{CHANNEL_ID}/9" in text
 

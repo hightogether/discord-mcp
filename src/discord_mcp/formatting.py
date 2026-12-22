@@ -10,13 +10,17 @@ from .models import (
     Attachment,
     Conversation,
     DirectChannel,
+    Embed,
     Message,
     Person,
+    Poll,
     Server,
     ServerChannel,
 )
 
 _REPLY_LENGTH = 80
+# For each text of an embed or poll.
+_DETAIL_LENGTH = 200
 _BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
@@ -177,14 +181,13 @@ def _render_message(
     if message.forwarded is not None:
         parts.append(f"[forwarded] {_indented(message.forwarded)}".rstrip())
     if message.poll:
-        parts.append(f"[poll: {_one_line(message.poll)}]")
+        parts.append(_render_poll(message.poll))
     parts += [_render_attachment(item) for item in message.attachments]
-    for embed in message.embeds:
-        title = f"{_one_line(embed.title)}, " if embed.title else ""
-        parts.append(f"[embed: {title}{_one_line(embed.kind)}]")
+    parts += [_render_embed(item) for item in message.embeds]
     parts += [f"[sticker: {_one_line(name)}]" for name in message.stickers]
 
     offset = f" {_offset(moment)}" if show_offset else ""
+    edited = ", edited" if message.edited else ""
     body = " ".join(parts) or "[no readable content]"
     author = names[message.author.id]
     if isinstance(message.channel, ServerChannel):
@@ -194,9 +197,12 @@ def _render_message(
             author += f" of {_server_name(server)} (server {server.id})"
     elif message.channel:
         author += f" in {_channel_title(message.channel)} (channel {message.channel.id})"
-    line = f"[{moment:%Y-%m-%d %H:%M}{offset}] {author} (id:{message.id}): {body}"
+    line = f"[{moment:%Y-%m-%d %H:%M}{offset}] {author} (id:{message.id}{edited}): {body}"
     if message.reply:
         line += f"\n  reply to {message.reply.message_id}: {_quote(message.reply.text)}"
+    if message.reactions:
+        reactions = ", ".join(f"{_one_line(r.emoji)} {r.count}" for r in message.reactions)
+        line += f"\n  reactions: {reactions}"
     return line
 
 
@@ -205,13 +211,40 @@ def _render_attachment(item: Attachment) -> str:
     return f"[attachment: {_one_line(item.name)}, {kind}, {_size(item.size)}]"
 
 
+def _render_embed(item: Embed) -> str:
+    details = [_short(item.title)] if item.title else []
+    details.append(_one_line(item.kind))
+    if item.url:
+        details.append(_short(item.url))
+    if item.description:
+        details.append(f'"{_short(item.description)}"')
+    return f"[embed: {', '.join(details)}]"
+
+
+def _render_poll(poll: Poll) -> str:
+    answers = []
+    for answer in poll.answers:
+        votes = "" if answer.votes is None else f" ({answer.votes})"
+        answers.append(f'"{_short(answer.text)}"{votes}')
+    if poll.final:
+        status = "final votes"
+    elif any(answer.votes is not None for answer in poll.answers):
+        status = "votes so far"
+    else:
+        status = "no votes reported"
+    return f"[poll: {_short(poll.question)}, options: {', '.join(answers)}, {status}]"
+
+
+def _short(text: str, length: int = _DETAIL_LENGTH) -> str:
+    line = _one_line(text)
+    return line if len(line) <= length else line[: length - 3] + "..."
+
+
 def _quote(text: str | None) -> str:
     if text is None:
         return "[not available]"
-    line = _one_line(text)
-    if not line:
-        return "[no text]"
-    return f'"{line if len(line) <= _REPLY_LENGTH else line[: _REPLY_LENGTH - 3] + "..."}"'
+    line = _short(text, _REPLY_LENGTH)
+    return f'"{line}"' if line else "[no text]"
 
 
 def _size(size: int) -> str:

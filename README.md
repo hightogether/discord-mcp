@@ -84,6 +84,11 @@ Start a new session, where `/mcp` shows whether it is connected. To remove it, r
 `read_messages` returns up to 500 messages per call. When more remain it says so and gives a
 `next_cursor`, which goes in `after` or `before` as the result indicates.
 
+Transcripts also show replies, edits, reactions, poll options and votes, attachment names, and the
+title, address and description of embeds, with long texts shortened. Nothing extra is requested or
+downloaded for this. Discord leaves reactions out of search results; `get_message_context` shows
+them.
+
 `search_messages` needs a query or at least one filter, and every one given must match:
 
 | Filter | Finds messages |

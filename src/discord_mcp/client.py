@@ -34,6 +34,9 @@ from .models import (
     HistoryScan,
     Message,
     Person,
+    Poll,
+    PollAnswer,
+    Reaction,
     Reply,
     SearchResult,
     Server,
@@ -1011,14 +1014,26 @@ class DiscordClient:
                 for item in source.attachments
             ),
             embeds=tuple(
-                Embed(item.type or "unknown", item.title)
-                for source in sources
-                for item in source.embeds
+                self._to_embed(item, names) for source in sources for item in source.embeds
             ),
             stickers=tuple(item.name for source in sources for item in source.stickers),
-            poll=message.poll.question if message.poll else None,
+            poll=_to_poll(message.poll) if message.poll else None,
+            reactions=tuple(
+                Reaction(_emoji_name(item.emoji), item.count) for item in message.reactions
+            ),
+            edited=message.edited_at is not None,
             system_event=message.type.name if message.is_system() else None,
             channel=origin,
+        )
+
+    def _to_embed(self, embed: discord.Embed, names: dict[int, str]) -> Embed:
+        if embed.type == "poll_result":
+            return _to_poll_result(embed)
+        return Embed(
+            kind=embed.type or "unknown",
+            title=embed.title,
+            description=(self._readable(embed.description, names) if embed.description else None),
+            url=embed.url,
         )
 
     def _to_reply(self, message: discord.Message, names: dict[int, str]) -> Reply | None:
@@ -1133,6 +1148,43 @@ def _recipients(channel: PrivateChannel) -> list[discord.User]:
 
 def _to_person(user: discord.User | discord.Member) -> Person:
     return Person(id=str(user.id), username=user.name, display_name=user.display_name)
+
+
+def _emoji_name(emoji: discord.Emoji | discord.PartialEmoji | str) -> str:
+    if isinstance(emoji, str):
+        return emoji
+    if not emoji.name:
+        return "[deleted emoji]"
+    return f":{emoji.name}:" if emoji.id else emoji.name
+
+
+def _to_poll(poll: discord.Poll) -> Poll:
+    # The library also gives zero votes when Discord leaves the results out.
+    known = poll.is_finalized() or poll.total_votes > 0
+    return Poll(
+        question=poll.question,
+        answers=tuple(
+            PollAnswer(
+                f"{_emoji_name(answer.emoji)} {answer.text}" if answer.emoji else answer.text,
+                answer.vote_count if known else None,
+            )
+            for answer in poll.answers
+        ),
+        final=poll.is_finalized(),
+    )
+
+
+def _to_poll_result(embed: discord.Embed) -> Embed:
+    """Describe the notice that Discord posts when a poll ends, which has its data in fields."""
+    fields = {field.name: field.value for field in embed.fields}
+    total = fields.get("total_votes") or "unknown"
+    winner = fields.get("victor_answer_text") or fields.get("victor_answer_emoji_name")
+    if winner:
+        votes = fields.get("victor_answer_votes") or "unknown"
+        result = f"winner: {winner}, votes: {votes} of {total}"
+    else:
+        result = f"no single winner, total votes: {total}"
+    return Embed("poll_result", fields.get("poll_question_text"), result)
 
 
 def _to_direct_channel(channel: PrivateChannel) -> DirectChannel:

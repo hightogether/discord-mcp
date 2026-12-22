@@ -373,6 +373,10 @@ def _search_status(result: SearchResult, searched: str, zone: tzinfo) -> list[st
     lines.append(f"Searched: {searched}")
     if result.total is not None:
         lines.append(f"Method: Discord search, which reported {result.total} matches in total.")
+        if count:
+            lines.append(
+                "Discord search leaves reactions out. Use get_message_context to see them."
+            )
     if result.scan is not None:
         scan = result.scan
         reach = "the whole range" if scan.complete else "only part of the range"

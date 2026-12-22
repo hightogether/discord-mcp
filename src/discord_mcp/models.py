@@ -75,6 +75,29 @@ class Attachment:
 class Embed:
     kind: str
     title: str | None
+    description: str | None = None
+    url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Reaction:
+    emoji: str
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PollAnswer:
+    text: str
+    # None when Discord did not report any votes, which is not the same as having none.
+    votes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class Poll:
+    question: str
+    answers: tuple[PollAnswer, ...]
+    # Whether the poll ended and its votes were counted precisely.
+    final: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +120,9 @@ class Message:
     attachments: tuple[Attachment, ...] = ()
     embeds: tuple[Embed, ...] = ()
     stickers: tuple[str, ...] = ()
-    poll: str | None = None
+    poll: Poll | None = None
+    reactions: tuple[Reaction, ...] = ()
+    edited: bool = False
     system_event: str | None = None
     # Set only when the messages of one page come from different channels.
     channel: DirectChannel | ServerChannel | None = None

@@ -11,6 +11,9 @@ from discord_mcp.models import (
     Embed,
     Message,
     Person,
+    Poll,
+    PollAnswer,
+    Reaction,
     Reply,
     Server,
     ServerChannel,
@@ -101,18 +104,60 @@ def test_other_content_is_listed_by_name_and_type() -> None:
             "",
             embeds=(Embed("link", "A page"), Embed("image", None)),
             stickers=("Cat",),
-            poll="Pizza?",
+            poll=Poll("Pizza?", (PollAnswer("Yes", 3), PollAnswer("No", 0)), final=True),
             forwarded="old news",
         ),
         message("2", datetime(2026, 12, 20, tzinfo=UTC), "", system_event="call"),
         message("3", datetime(2026, 12, 20, tzinfo=UTC), "x", reply=Reply("9", None)),
     )
     assert (
-        "[forwarded] old news [poll: Pizza?] [embed: A page, link] [embed: image] [sticker: Cat]"
-        in text
-    )
+        '[forwarded] old news [poll: Pizza?, options: "Yes" (3), "No" (0), final votes] '
+        "[embed: A page, link] [embed: image] [sticker: Cat]"
+    ) in text
     assert "[system: call]" in text
     assert "reply to 9: [not available]" in text
+
+
+def test_reactions_edits_embeds_and_polls() -> None:
+    moment = datetime(2026, 12, 20, tzinfo=UTC)
+    text = render(
+        message(
+            "1",
+            moment,
+            edited=True,
+            reply=Reply("9", "x"),
+            reactions=(Reaction("👍", 3), Reaction(":wave:", 1)),
+        ),
+        message(
+            "2",
+            moment,
+            "",
+            embeds=(Embed("link", "A page", "First\nsecond", "https://example.com/a"),),
+        ),
+        message("3", moment, "", poll=Poll("Q", (PollAnswer("A", 1),), final=False)),
+        message("4", moment, "", poll=Poll("Q", (PollAnswer("A", None),), final=False)),
+    )
+    assert 'Alex (id:1, edited): hi\n  reply to 9: "x"\n  reactions: 👍 3, :wave: 1\n' in text
+    assert '[embed: A page, link, https://example.com/a, "First second"]' in text
+    assert '[poll: Q, options: "A" (1), votes so far]' in text
+    assert '[poll: Q, options: "A", no votes reported]' in text
+
+
+def test_long_embeds_and_polls_are_shortened_and_cleaned() -> None:
+    long = "a\u202e\x00\n" + "b" * 5000
+    text = render(
+        message(
+            "1",
+            datetime(2026, 12, 20, tzinfo=UTC),
+            "",
+            embeds=(Embed("rich", long, long, long),),
+            poll=Poll(long, (PollAnswer(long, 1),), final=True),
+            reactions=(Reaction("x\ny", 1),),
+        )
+    )
+    assert len(text) < 1300 and text.count("b...") == 5
+    assert "\u202e" not in text and "\x00" not in text
+    assert "\n  reactions: x y 1" in text and len(text.splitlines()) == 5
 
 
 def test_messages_cannot_imitate_other_lines() -> None:
