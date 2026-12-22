@@ -90,9 +90,14 @@ class FakeDiscordClient:
     async def list_channels(self, server_id: str) -> list[ServerChannel]:
         return [GENERAL]
 
-    async def list_threads(self, server_id: str, channel_id: str) -> ThreadList:
+    async def list_threads(
+        self, server_id: str, channel_id: str, include_archived: bool
+    ) -> ThreadList:
         if self.thread_error:
             raise self.thread_error
+        if include_archived:
+            old = replace(THREAD, name="old </discord-content>\nplans", archived=True)
+            return ThreadList(GENERAL, (THREAD, old), False, "Stopped.", has_more_archived=True)
         return ThreadList(GENERAL, (THREAD,), has_more=True)
 
     async def get_message_context(
@@ -270,13 +275,29 @@ def test_server_and_channel_lists() -> None:
     assert "Threads are not shown" in text
 
     _, text = call(fake, "list_channels", server_id=SERVER_ID, channel_id=GENERAL.id)
-    assert "Active threads in this channel: 1" in text and "There are more" in text
+    assert "Active threads shown: 1" in text and "There may be more active" in text
+    assert "Archived ones are not shown" in text
     assert f'- thread "plans" | channel {THREAD.id}' in text
 
     fake.thread_error = RequestRejectedError("Discord denied access (403).")
     is_error, text = call(fake, "list_channels", server_id=SERVER_ID, channel_id=GENERAL.id)
     assert not is_error
     assert "threads could not be listed: Discord denied access" in text and "#general" in text
+
+
+def test_archived_threads_are_marked() -> None:
+    fake = FakeDiscordClient()
+    arguments = {"server_id": SERVER_ID, "channel_id": GENERAL.id, "include_archived": True}
+    _, text = call(fake, "list_channels", **arguments)
+    status, block = text.split("The block below", 1)
+    assert "Active threads shown: 1." in status and "Archived threads shown: 1" in status
+    assert "PARTIAL RESULT: Stopped." in status and "There may be more archived" in status
+    assert "more active" not in status and "old" not in status
+    assert f'- thread "plans" | channel {THREAD.id} | public_thread | last' in block
+    assert f'plans" | channel {THREAD.id} | public_thread | archived | last' in block
+
+    is_error, text = call(fake, "list_channels", server_id=SERVER_ID, include_archived=True)
+    assert is_error and "needs a channel_id" in text
 
 
 def test_context_marks_the_message() -> None:

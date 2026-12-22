@@ -75,7 +75,7 @@ Start a new session, where `/mcp` shows whether it is connected. To remove it, r
 | `list_dms` | Open DMs and group DMs, most recent first |
 | `find_dm` | Open DMs matching a username, display name or group name |
 | `list_servers` | The servers you have joined |
-| `list_channels` | The channels you can read in a server, or the active threads of one channel |
+| `list_channels` | The channels you can read in a server, or the threads of one channel or forum |
 | `read_messages` | A DM, channel or thread as a chronological transcript, over a date range |
 | `search_messages` | Messages by text, author, date and other filters, with links, in one channel, a whole server or every DM |
 | `recent_mentions` | Messages that mentioned you in the past week, in all servers or in one |
@@ -117,7 +117,9 @@ roles and of @everyone are included unless you leave them out with `include_role
 the result says which part is missing.
 
 Discord does not let user accounts list all the active threads of a server at once. Give
-`list_channels` a channel to see its active threads.
+`list_channels` a channel or forum to see its active threads, and set `include_archived` to see the
+archived ones too, which are marked. Up to 100 of each are shown, the latest activity first, and the
+result says when there may be more. Discord may leave out private threads you have not joined.
 
 ## Privacy
 

@@ -57,6 +57,46 @@ def test_active_threads_are_listed_for_one_channel(api: FakeDiscord) -> None:
     assert api.params["archived"] == "false"
 
 
+@pytest.mark.parametrize("ignored", [False, True])
+def test_archived_threads_are_listed_when_asked_for(api: FakeDiscord, ignored: bool) -> None:
+    # Discord ignoring the parameter must not mix up or repeat threads.
+    api.ignore_archived = ignored
+    api.threads = [thread(THREAD + index, f"t{index}", archived=index >= 2) for index in range(40)]
+    found = use(lambda client: client.list_threads(str(SERVER), str(GENERAL)))
+    assert [t.name for t in found.threads] == ["t0", "t1"]
+    assert found.has_more_archived is None
+
+    found = use(lambda client: client.list_threads(str(SERVER), str(GENERAL), True))
+    assert [t.name for t in found.threads] == [f"t{index}" for index in range(40)]
+    assert [t.archived for t in found.threads] == [False] * 2 + [True] * 38
+    assert not found.has_more and found.has_more_archived is False
+    assert api.params["archived"] == "true"
+
+
+def test_archived_threads_of_a_forum(api: FakeDiscord) -> None:
+    api.threads = [thread(THREAD, "solved", archived=True)]
+    found = use(lambda client: client.list_threads(str(SERVER), str(FORUM), True))
+    assert found.channel.kind == "forum" and [t.name for t in found.threads] == ["solved"]
+    assert api.requests[-1] == f"GET /channels/{FORUM}/threads/search"
+
+
+def test_missing_archived_threads_are_reported(api: FakeDiscord) -> None:
+    api.threads = [thread(THREAD + index, f"t{index}", archived=index > 0) for index in range(200)]
+    found = use(lambda client: client.list_threads(str(SERVER), str(GENERAL), True))
+    assert len(found.threads) == 101 and found.has_more_archived and not found.has_more
+    assert found.partial_reason is None
+
+    # Login, three requests for the server, one page of active threads and one of archived ones.
+    found = use(lambda client: client.list_threads(str(SERVER), str(GENERAL), True), max_requests=6)
+    assert len(found.threads) == 26 and found.has_more_archived
+    assert "limit of 6 requests" in (found.partial_reason or "")
+
+    api.archived_thread_error = 403
+    found = use(lambda client: client.list_threads(str(SERVER), str(GENERAL), True))
+    assert [t.name for t in found.threads] == ["t0"] and found.has_more_archived
+    assert "403" in (found.partial_reason or "")
+
+
 def test_thread_list_problems_are_reported(api: FakeDiscord) -> None:
     api.threads = [thread(THREAD + index, f"t{index}") for index in range(300)]
     found = use(lambda client: client.list_threads(str(SERVER), str(GENERAL)))

@@ -175,24 +175,32 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             return f"Servers: {len(servers)}.\n{wrap_untrusted(render_servers(servers))}"
 
     @server.tool(annotations=READ_ONLY, structured_output=False)
-    async def list_channels(server_id: ServerId, channel_id: ChannelId | None = None) -> str:
+    async def list_channels(
+        server_id: ServerId,
+        channel_id: ChannelId | None = None,
+        include_archived: Annotated[
+            bool, Field(description="With channel_id, list its archived threads too")
+        ] = False,
+    ) -> str:
         """List the channels of a server that the owner can read.
 
         Threads are not included. To list the active threads of one channel or forum instead,
-        give its channel_id too.
+        give its channel_id too. Add include_archived to list its archived threads as well.
         """
         with _tool_call("list_channels") as call:
+            if include_archived and channel_id is None:
+                raise ToolError("include_archived needs a channel_id.")
             notes = []
             if channel_id is not None:
                 try:
-                    found = await client.list_threads(server_id, channel_id)
+                    found = await client.list_threads(server_id, channel_id, include_archived)
                 except RequestRejectedError as error:
-                    notes.append(f"The active threads could not be listed: {error}")
+                    notes.append(f"The threads could not be listed: {error}")
                 else:
                     call.count = len(found.threads)
                     return _thread_list(found, zone)
             else:
-                notes.append("Threads are not shown. Give a channel_id to list its active ones.")
+                notes.append("Threads are not shown. Give a channel_id to list them.")
             channels = await client.list_channels(server_id)
             call.count = len(channels)
             if not channels:
@@ -360,11 +368,17 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
 
 
 def _thread_list(found: ThreadList, zone: tzinfo) -> str:
-    lines = [f"Active threads in this channel: {len(found.threads)}. Archived ones are not shown."]
+    archived = sum(thread.archived for thread in found.threads)
+    lines = [f"Active threads shown: {len(found.threads) - archived}."]
+    if found.has_more_archived is None:
+        lines.append("Archived ones are not shown. Set include_archived to list them too.")
+    else:
+        lines.append(f"Archived threads shown: {archived}, marked as archived.")
     if found.partial_reason:
         lines.append(f"PARTIAL RESULT: {found.partial_reason}")
-    if found.has_more:
-        lines.append("There are more active threads. These are the ones with the latest activity.")
+    for kind, has_more in (("active", found.has_more), ("archived", found.has_more_archived)):
+        if has_more:
+            lines.append(f"There may be more {kind} threads. Those shown have the latest activity.")
     listing = render_server_channels([found.channel, *found.threads], zone)
     return "\n".join([*lines, wrap_untrusted(listing)])
 

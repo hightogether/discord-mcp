@@ -64,8 +64,9 @@ def render_server_channels(channels: Iterable[ServerChannel], timezone: tzinfo) 
     lines = []
     for channel in channels:
         category = f" | category {_one_line(channel.category)}" if channel.category else ""
+        archived = " | archived" if channel.archived else ""
         lines.append(
-            f"- {_place_name(channel)} | channel {channel.id} | {channel.kind}{category}"
+            f"- {_place_name(channel)} | channel {channel.id} | {channel.kind}{archived}{category}"
             f" | last activity {_activity(channel.last_activity, timezone)}"
         )
     return "\n".join(lines)

@@ -236,46 +236,60 @@ class DiscordClient:
         """Return the channels of a server that the owner can read, in Discord's order."""
         return list((await self._server_details(server_id, self._budget())).channels.values())
 
-    async def list_threads(self, server_id: str, channel_id: str) -> ThreadList:
-        """Return the active threads of one channel."""
+    async def list_threads(
+        self, server_id: str, channel_id: str, include_archived: bool = False
+    ) -> ThreadList:
+        """Return the active threads of one channel, and optionally the archived ones."""
         budget = self._budget()
         details = await self._server_details(server_id, budget)
         channel = details.channels.get(channel_id)
         if channel is None:
             raise ClientError("That is not a readable channel of this server.")
 
+        threads, has_more, error = await self._find_threads(channel, False, budget)
+        if error is not None and not threads:
+            raise error
+        has_more_archived = None
+        if include_archived:
+            has_more_archived = True
+            # Any failure would most likely repeat, so do not insist after one.
+            if error is None:
+                archived, has_more_archived, error = await self._find_threads(channel, True, budget)
+                threads += archived
+        return ThreadList(
+            channel, tuple(threads), has_more, str(error) if error else None, has_more_archived
+        )
+
+    async def _find_threads(
+        self, channel: ServerChannel, archived: bool, budget: RequestBudget
+    ) -> tuple[list[ServerChannel], bool, ClientError | None]:
+        """Return threads, whether there may be more, and what stopped the listing, if anything."""
         threads: list[ServerChannel] = []
-        partial_reason = None
         offset = 0
         has_more = True
         while has_more and offset < _MAX_THREADS:
             # The library has no method for this. Listing every active thread of a server
             # at once is not possible with a user account.
             params = {
-                "archived": "false",
+                "archived": str(archived).lower(),
                 "sort_by": "last_message_time",
                 "sort_order": "desc",
                 "limit": _THREAD_PAGE_SIZE,
                 "offset": offset,
             }
-            route = Route("GET", "/channels/{channel_id}/threads/search", channel_id=channel_id)
+            route = Route("GET", "/channels/{channel_id}/threads/search", channel_id=channel.id)
             send = partial(self._discord.http.request, route, params=params)
             try:
                 data = await self._request(budget, send)
             except ClientError as error:
-                if not offset:
-                    raise
-                partial_reason = str(error)
-                break
+                return threads, True, error
             page = data["threads"]
-            threads += [
-                _channel_from_data(thread, details.server)
-                for thread in page
-                if not thread.get("thread_metadata", {}).get("archived")
-            ]
+            found = [_channel_from_data(thread, channel.server) for thread in page]
+            # Checked here too, in case Discord ignores the parameter.
+            threads += [thread for thread in found if thread.archived == archived]
             offset += len(page)
             has_more = bool(data.get("has_more")) and bool(page)
-        return ThreadList(channel, tuple(threads), has_more, partial_reason)
+        return threads, has_more, None
 
     async def read_messages(
         self,
@@ -1356,6 +1370,7 @@ def _to_server_channel(
         server=server,
         category=category.name if category else None,
         last_activity=snowflake_time(last) if last else None,
+        archived=isinstance(channel, discord.Thread) and channel.archived,
     )
 
 
@@ -1367,6 +1382,7 @@ def _channel_from_data(data: dict[str, Any], server: Server) -> ServerChannel:
         kind=discord.ChannelType(data["type"]).name,
         server=server,
         last_activity=snowflake_time(int(last)) if last else None,
+        archived=bool(data.get("thread_metadata", {}).get("archived")),
     )
 
 

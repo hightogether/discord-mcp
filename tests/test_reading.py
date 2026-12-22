@@ -126,6 +126,8 @@ class FakeDiscord:
         self.body: dict[str, Any] = {}
         self.member_error = False
         self.thread_error = False
+        self.archived_thread_error: int | None = None
+        self.ignore_archived = False
         self.threads = [thread(THREAD, "plans")]
         self.server_channels = [
             server_channel(GENERAL, "general", parent_id=str(CATEGORY), position=1),
@@ -182,9 +184,18 @@ class FakeDiscord:
                 response = SimpleNamespace(status=403, reason="x")
                 raise discord.Forbidden(response, "x")
             self.params = kwargs["params"]
+            archived = self.params["archived"] == "true"
+            if archived and self.archived_thread_error:
+                response = SimpleNamespace(status=self.archived_thread_error, reason="x")
+                raise discord.HTTPException(response, "x")
+            threads = [
+                item
+                for item in self.threads
+                if self.ignore_archived or item["thread_metadata"]["archived"] == archived
+            ]
             offset = self.params["offset"]
-            page = self.threads[offset : offset + self.params["limit"]]
-            return {"threads": page, "has_more": offset + len(page) < len(self.threads)}
+            page = threads[offset : offset + self.params["limit"]]
+            return {"threads": page, "has_more": offset + len(page) < len(threads)}
         if path == "/users/@me/mentions":
             self.params = kwargs["params"]
             return self._history(self.params, self.mentions)

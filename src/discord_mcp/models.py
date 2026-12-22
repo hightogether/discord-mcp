@@ -57,16 +57,24 @@ class ServerChannel:
     server: Server
     category: str | None = None
     last_activity: datetime | None = None
+    # Only threads can be archived.
+    archived: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ThreadList:
-    """Active threads of one channel, most recent activity first."""
+    """Threads of one channel: the active ones, then the archived ones if they were asked for.
+
+    Each group has its most recent activity first.
+    """
 
     channel: ServerChannel
     threads: tuple[ServerChannel, ...]
+    # Whether there are more active threads.
     has_more: bool
     partial_reason: str | None = None
+    # Whether there are more archived threads. None when they were not asked for.
+    has_more_archived: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
