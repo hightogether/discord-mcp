@@ -1,3 +1,19 @@
 # Local project notes, never published
 SPEC.md
 CLAUDE.md
+
+# Secrets
+.env
+.env.*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
