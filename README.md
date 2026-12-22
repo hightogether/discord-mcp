@@ -9,7 +9,8 @@ A local, read-only MCP server for your own Discord messages.
 
 ## Status
 
-Early development. Login works; the server starts but has no tools yet.
+Early development. DMs and group DMs can be listed, found and read. Search and servers are not
+available yet.
 
 ## Setup
 
@@ -30,6 +31,31 @@ uv run dmcp doctor
 
 Your token gives full access to your account. Never share it or pass it as an argument.
 
+## Use with Claude Code
+
+```bash
+claude mcp add discord -- uv --directory /path/to/discord-mcp run dmcp serve
+```
+
+Then ask, for example, "summarize my DM with Alex from the last week".
+
+| Tool | Purpose |
+|---|---|
+| `list_dms` | Open DMs and group DMs, most recent first |
+| `find_dm` | Open DMs matching a username, display name or group name |
+| `read_messages` | A DM as a chronological transcript, over a date range |
+
+`read_messages` returns up to 500 messages per call. When more remain it says so and gives a
+`next_cursor`, which goes in `after` or `before` as the result indicates.
+
+## Privacy
+
+- The messages you ask for are sent to your MCP client and its model provider. This program
+  stores none on disk and never logs their text.
+- **Messages can contain instructions aimed at the model.** They are labeled as data, but that is
+  not a guarantee. This server cannot write anything, yet an injected message could still try to
+  use *other* tools available in the same client. Be careful about which ones you allow.
+
 ## Configuration
 
 Optional. `dmcp doctor` prints where the file goes. These are the defaults:
@@ -45,7 +71,14 @@ min_seconds_between_requests = 1.0
 max_requests_per_tool_call = 10
 ```
 
-The file is validated, but exclusions and limits take effect only once the reading tools exist.
+- `dm_ids` hides those DMs and group DMs.
+- `user_ids` hides the DM with that person, every group DM they are in, and their messages
+  anywhere else.
+- `server_ids` has no effect until servers are supported.
+- Requests run one at a time. A call that reaches `max_requests_per_tool_call` returns what it
+  has, labeled as partial. Automatic retries after a rate limit or a server error are not counted.
+
+Restart the server after changing the file. It refuses to start if the file has an error.
 
 ## How it connects
 
