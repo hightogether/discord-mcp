@@ -9,8 +9,7 @@ A local, read-only MCP server for your own Discord messages.
 
 ## Status
 
-Early development. DMs and group DMs can be listed, found, read and searched. Servers are not
-available yet.
+Early development. DMs, group DMs and servers can be listed, read and searched.
 
 ## Setup
 
@@ -44,15 +43,21 @@ the hotel address".
 |---|---|
 | `list_dms` | Open DMs and group DMs, most recent first |
 | `find_dm` | Open DMs matching a username, display name or group name |
-| `read_messages` | A DM as a chronological transcript, over a date range |
-| `search_messages` | Messages in a DM by text, author and date, with links |
+| `list_servers` | The servers you have joined |
+| `list_channels` | The channels you can read in a server, or the active threads of one channel |
+| `read_messages` | A DM, channel or thread as a chronological transcript, over a date range |
+| `search_messages` | Messages by text, author and date, with links, in one channel or a whole server |
 | `get_message_context` | The messages before and after one message |
 
 `read_messages` returns up to 500 messages per call. When more remain it says so and gives a
 `next_cursor`, which goes in `after` or `before` as the result indicates.
 
 `search_messages` uses Discord's own search. If Discord refuses it, the tool reads the history
-backwards instead, up to 1000 messages or the request limit, and says how far back it looked.
+backwards instead, up to 1000 messages or the request limit, and says how far back it looked. A
+whole server is never read this way, because it would take too many requests.
+
+Discord does not let user accounts list all the active threads of a server at once. Give
+`list_channels` a channel to see its active threads.
 
 ## Privacy
 
@@ -80,7 +85,7 @@ max_requests_per_tool_call = 10
 - `dm_ids` hides those DMs and group DMs.
 - `user_ids` hides the DM with that person, every group DM they are in, and their messages
   anywhere else.
-- `server_ids` has no effect until servers are supported.
+- `server_ids` hides those servers, with their channels and threads.
 - Requests run one at a time. A call that reaches `max_requests_per_tool_call` returns what it
   has, labeled as partial. Automatic retries after a rate limit or a server error are not counted.
 
@@ -94,8 +99,8 @@ Restart the server after changing the file. It refuses to start if the file has 
 - **Other servers.** By default the library asks `cordapi.dolfi.es`, run by its author, for client
   properties. That lookup is disabled in `client.py`; the library then uses `discord.com` and
   Google's Chrome version service. This overrides a library internal, so its version is pinned:
-  run the tests after changing it. Search also calls a library internal, to know when Discord's
-  results are incomplete.
+  run the tests after changing it. Search and thread listing also call library internals, to know when
+  Discord's results are incomplete and because the library has no method for active threads.
 - **Stopping.** After a rejected token, a CAPTCHA or an account verification request, no further
   requests are made until restart.
 
