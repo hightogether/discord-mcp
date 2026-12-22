@@ -179,8 +179,8 @@ Restart the server after changing the file. It refuses to start if the file has 
   for active threads.
 - **Search across every DM.** This uses `POST /users/@me/messages/search/tabs`, the only request
   that is not a GET. It changes nothing. It is known from
-  [unofficial documentation](https://docs.discord.food/resources/message#search-user-messages-by-tab)
-  and has not been tried against Discord yet. The library's `search_user` was not used, because
+  [unofficial documentation](https://docs.discord.food/resources/message#search-user-messages-by-tab).
+  The library's `search_user` was not used, because
   the address it calls is not documented.
 - **Stopping.** After a rejected token, a CAPTCHA or an account verification request, no further
   requests are made until restart.
