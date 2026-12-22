@@ -117,10 +117,13 @@ class FakeDiscord:
         self.fail_after: int | None = None
         self.search_error: int | None = None
         self.search_extra: dict[str, Any] = {}
+        # What Discord says about the DMs of the results of a search over all of them.
+        self.search_channels: list[dict[str, Any]] = []
         self.unreturned_matches = 0
         self.mentions: list[dict[str, Any]] = []
         self.refused: set[int] = set()
         self.params: dict[str, Any] = {}
+        self.body: dict[str, Any] = {}
         self.member_error = False
         self.thread_error = False
         self.threads = [thread(THREAD, "plans")]
@@ -187,6 +190,17 @@ class FakeDiscord:
             return self._history(self.params, self.mentions)
         if path == "/users/@me/channels":
             return self.channels
+        if path == "/users/@me/messages/search/tabs":
+            if self.search_error is not None:
+                response = SimpleNamespace(status=self.search_error, reason="x")
+                raise discord.HTTPException(response, "x")
+            assert route.method == "POST" and "params" not in kwargs
+            self.body = kwargs["json"]
+            self.params = self.body["tabs"]["messages"]
+            result = self._search(self.params)
+            deep = result.pop("doing_deep_historical_index", False)
+            tab = result | {"channels": self.search_channels, "cursor": {}, "time_spent_ms": 1}
+            return {"doing_deep_historical_index": deep, "tabs": {"messages": tab}}
         if path.endswith("/messages/search"):
             if self.search_error is not None:
                 response = SimpleNamespace(status=self.search_error, reason="x")

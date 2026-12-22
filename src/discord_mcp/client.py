@@ -26,6 +26,7 @@ from .config import Config
 from .limits import RequestBudget, RequestLimitReached, Throttle
 from .models import (
     Account,
+    AllDirectChannels,
     Attachment,
     ContentKind,
     Conversation,
@@ -119,7 +120,7 @@ class _Filters:
         if self.mentions is not None:
             params["mentions"] = [self.mentions]
         if self.pinned is not None:
-            params["pinned"] = str(self.pinned).lower()
+            params["pinned"] = self.pinned
         if self.extension is not None:
             params["attachment_extension"] = [self.extension]
         return params
@@ -381,6 +382,33 @@ class DiscordClient:
                 f"{error} The server could not be searched. Search one of its channels instead."
             ) from None
 
+    async def search_dms(
+        self,
+        query: str | None = None,
+        author_id: str | None = None,
+        after: datetime | int | None = None,
+        before: datetime | int | None = None,
+        limit: int = 25,
+        has: ContentKind | None = None,
+        mentions: str | None = None,
+        pinned: bool | None = None,
+        attachment_extension: str | None = None,
+    ) -> SearchResult:
+        """Like search_messages, but across every DM and group DM."""
+        filters = _Filters(query, author_id, has, mentions, pinned, attachment_extension)
+        self._check_search(filters, after, before, limit)
+        lower, upper = _resolve_bounds(after, before)
+        budget = self._budget()
+        filters = _normalized(filters, await self._ensure_login(budget))
+        # Fetched before searching, because no result can be shown without knowing its DM.
+        await self._private_channels(budget)
+        try:
+            return await self._search(AllDirectChannels(), filters, lower, upper, limit, budget)
+        except RequestRejectedError as error:
+            raise ClientError(
+                f"{error} The DMs could not be searched all at once. Search one of them instead."
+            ) from None
+
     async def recent_mentions(
         self,
         server_id: str | None = None,
@@ -490,7 +518,7 @@ class DiscordClient:
 
     async def _search(
         self,
-        target: ReadableChannel | Server,
+        target: ReadableChannel | Server | AllDirectChannels,
         filters: _Filters,
         lower: int | None,
         upper: int | None,
@@ -503,8 +531,13 @@ class DiscordClient:
         next_cursor = partial_reason = None
         cursor = upper
         threads: dict[str, Any] = {}
+        dms: dict[int, PrivateChannel] = {}
+        endpoint: Callable[[dict[str, Any]], Awaitable[Any]]
         # Server channels can only be searched through their server.
-        if isinstance(target, Server):
+        if isinstance(target, AllDirectChannels):
+            dms = {channel.id: channel for channel in self._channels}
+            endpoint = self._search_all_dms
+        elif isinstance(target, Server):
             endpoint = partial(self._discord.http.search_guild, int(target.id))
         elif isinstance(target, discord.DMChannel | discord.GroupChannel):
             endpoint = partial(self._discord.http.search_channel, target.id)
@@ -521,10 +554,18 @@ class DiscordClient:
                 # Without this, Discord silently leaves age-restricted channels out.
                 user = self._discord.user
                 if user is not None and user.nsfw_allowed is not None:
-                    params["include_nsfw"] = str(user.nsfw_allowed).lower()
-            elif not isinstance(target, discord.DMChannel | discord.GroupChannel):
+                    params["include_nsfw"] = user.nsfw_allowed
+            elif not isinstance(
+                target, AllDirectChannels | discord.DMChannel | discord.GroupChannel
+            ):
                 params["channel_id"] = [target.id]
             # Not channel.search(), because it drops the total and the indexing notice.
+            if not isinstance(target, AllDirectChannels):
+                # In a query string, only text and numbers are possible.
+                params = {
+                    name: str(value).lower() if isinstance(value, bool) else value
+                    for name, value in params.items()
+                }
             send = partial(endpoint, params)
             try:
                 data = await self._request(budget, send)
@@ -534,16 +575,23 @@ class DiscordClient:
                 next_cursor, partial_reason = cursor, str(error)
                 break
 
+            for item in data.get("channels", []) if isinstance(target, AllDirectChannels) else []:
+                # DMs that are closed appear here, but not in the list of open ones.
+                if int(item["id"]) not in dms and (channel := self._to_private_channel(item)):
+                    dms[channel.id] = channel
+
+            def origin(channel_id: int) -> Any:
+                if isinstance(target, Server):
+                    return self._discord.get_partial_messageable(
+                        channel_id, guild_id=int(target.id)
+                    )
+                if isinstance(target, AllDirectChannels):
+                    return dms.get(channel_id) or self._discord.get_partial_messageable(channel_id)
+                return target
+
             page = [
                 self._discord._connection.create_message(
-                    channel=(
-                        self._discord.get_partial_messageable(
-                            int(group[0]["channel_id"]), guild_id=int(target.id)
-                        )
-                        if isinstance(target, Server)
-                        else target
-                    ),
-                    data=group[0],
+                    channel=origin(int(group[0]["channel_id"])), data=group[0]
                 )
                 for group in data["messages"]
                 if group
@@ -577,13 +625,86 @@ class DiscordClient:
             if len(found) >= limit:
                 next_cursor = cursor
                 break
-        if isinstance(target, Server):
+        if isinstance(target, AllDirectChannels):
+            page_result = self._to_dms_page(target, found, next_cursor, partial_reason)
+        elif isinstance(target, Server):
             page_result = await self._to_server_page(
                 target, found, threads, next_cursor, partial_reason, budget
             )
         else:
             page_result = self._to_conversation(target, found, False, next_cursor, partial_reason)
         return SearchResult(page_result, total=total)
+
+    async def _search_all_dms(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Send one search over every private channel.
+
+        This is the only POST in this program, and it changes nothing. The library's own
+        http.search_user uses another address, which is not publicly documented.
+        """
+        search = {
+            name: str(value) if name in ("min_id", "max_id") else value
+            for name, value in params.items()
+        }
+        # The names of the tabs are fixed, but any of them accepts any filter.
+        body = {"tabs": {"messages": search}, "track_exact_total_hits": True}
+        route = Route("POST", "/users/@me/messages/search/tabs")
+        data: Any = await self._discord.http.request(route, json=body)
+        try:
+            tab = data["tabs"]["messages"]
+            return {
+                "messages": tab["messages"],
+                "channels": tab.get("channels") or [],
+                "total_results": tab["total_results"],
+                "doing_deep_historical_index": data.get("doing_deep_historical_index"),
+            }
+        except (KeyError, TypeError):
+            raise ClientError("Discord answered the search in an unexpected format.") from None
+
+    def _to_private_channel(self, data: dict[str, Any]) -> PrivateChannel | None:
+        """Read a DM that came with search results, if it says who is in it."""
+        user = self._discord.user
+        recipients = data.get("recipients")
+        if user is None or recipients is None:
+            return None
+        kind, state = data.get("type"), self._discord._connection
+        if kind == discord.ChannelType.private.value and recipients:
+            return discord.DMChannel(me=user, state=state, data=data)  # type: ignore[arg-type]
+        if kind == discord.ChannelType.group.value:
+            return discord.GroupChannel(me=user, state=state, data=data)  # type: ignore[arg-type]
+        return None
+
+    def _to_dms_page(
+        self,
+        target: AllDirectChannels,
+        found: list[discord.Message],
+        next_cursor: int | None,
+        partial_reason: str | None,
+    ) -> Conversation:
+        """Keep the results whose DM is known and not hidden by the config."""
+        messages = []
+        omitted = unknown = 0
+        for message in sorted(found, key=lambda message: message.id):
+            channel = message.channel
+            if not isinstance(channel, discord.DMChannel | discord.GroupChannel):
+                unknown += 1
+            elif self._dm_block(channel) is not None or self._is_hidden(message):
+                omitted += 1
+            else:
+                messages.append(
+                    self._to_message(message, _recipients(channel), _to_direct_channel(channel))
+                )
+        reasons = [partial_reason] if partial_reason else []
+        if unknown:
+            reasons.append(f"Matches left out because their DM could not be identified: {unknown}.")
+        return Conversation(
+            channel=target,
+            messages=tuple(messages),
+            forward=False,
+            has_more=next_cursor is not None,
+            next_cursor=str(next_cursor) if next_cursor is not None else None,
+            partial_reason=" ".join(reasons) or None,
+            omitted=omitted,
+        )
 
     async def _to_server_page(
         self,

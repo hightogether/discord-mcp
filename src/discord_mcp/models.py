@@ -35,6 +35,11 @@ class DirectChannel:
 
 
 @dataclass(frozen=True, slots=True)
+class AllDirectChannels:
+    """Every DM and group DM, as the place that was searched."""
+
+
+@dataclass(frozen=True, slots=True)
 class Server:
     id: str
     # None when the name was not needed and has not been fetched.
@@ -132,9 +137,9 @@ class Message:
 class Conversation:
     """One page of messages, in chronological order."""
 
-    # A server when the messages come from several of its channels, and None when they come
-    # from anywhere.
-    channel: DirectChannel | ServerChannel | Server | None
+    # A server when the messages come from several of its channels, AllDirectChannels when they
+    # come from several DMs, and None when they come from anywhere.
+    channel: DirectChannel | ServerChannel | Server | AllDirectChannels | None
     messages: tuple[Message, ...]
     # True when the page moves forward in time, so the next one follows its last message.
     forward: bool

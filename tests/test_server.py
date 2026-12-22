@@ -12,6 +12,7 @@ from mcp import Client
 
 from discord_mcp.client import ClientError, RequestRejectedError
 from discord_mcp.models import (
+    AllDirectChannels,
     Conversation,
     DirectChannel,
     HistoryScan,
@@ -73,6 +74,10 @@ class FakeDiscordClient:
         self, server_id: str, query: str | None, **arguments: Any
     ) -> SearchResult:
         self.arguments = {"server_id": server_id}
+        return self.result
+
+    async def search_dms(self, query: str | None, **arguments: Any) -> SearchResult:
+        self.arguments = {"all_dms": True} | arguments
         return self.result
 
     async def recent_mentions(self, server_id: str | None, **arguments: Any) -> Conversation:
@@ -184,11 +189,31 @@ def test_a_partial_scan_says_how_far_back_it_looked() -> None:
 
 def test_search_needs_exactly_one_place() -> None:
     fake = FakeDiscordClient()
-    for places in ({}, {"channel_id": CHANNEL_ID, "server_id": SERVER_ID}):
+    places: dict[str, Any]
+    for places in (
+        {},
+        {"all_dms": False},
+        {"channel_id": CHANNEL_ID, "server_id": SERVER_ID},
+        {"channel_id": CHANNEL_ID, "all_dms": True},
+        {"server_id": SERVER_ID, "all_dms": True},
+    ):
         is_error, text = call(fake, "search_messages", query="x", **places)
         assert is_error and "exactly one" in text
     assert not call(fake, "search_messages", query="x", server_id=SERVER_ID)[0]
     assert fake.arguments == {"server_id": SERVER_ID}
+
+
+def test_a_search_of_all_dms_names_each_one() -> None:
+    fake = FakeDiscordClient()
+    page = Conversation(AllDirectChannels(), (replace(MESSAGE, channel=CHANNEL),), False)
+    fake.result = SearchResult(page, total=7)
+    is_error, text = call(fake, "search_messages", all_dms=True, query="text", has="link")
+    status, block = text.split("The block below", 1)
+    assert not is_error
+    assert fake.arguments["all_dms"] and fake.arguments["has"] == "link"
+    assert "reported 7 matches" in status and "can include messages that are not shown" in status
+    assert "# Several DMs" in block and f"Alex in DM with Alex (channel {CHANNEL_ID})" in block
+    assert f"https://discord.com/channels/@me/{CHANNEL_ID}/9" in block
 
 
 def test_search_reports_the_filters_it_used() -> None:

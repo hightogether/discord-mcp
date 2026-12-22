@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from datetime import datetime, tzinfo
 
 from .models import (
+    AllDirectChannels,
     Attachment,
     Conversation,
     DirectChannel,
@@ -95,6 +96,8 @@ def render_transcript(
     channel = conversation.channel
     if channel is None:
         title = "# Several servers"
+    elif isinstance(channel, AllDirectChannels):
+        title = "# Several DMs"
     else:
         kind = "server" if isinstance(channel, Server) else "channel"
         title = f"# {_channel_title(channel)} ({kind} {channel.id})"
@@ -123,7 +126,8 @@ def render_transcript(
     for index, message in enumerate(messages):
         if message.id == highlight:
             lines[index] = f">> {lines[index]}"
-        if links and (origin := message.channel or channel):
+        origin = message.channel or channel
+        if links and origin and not isinstance(origin, AllDirectChannels):
             link = _link(origin, message.id)
             lines[index] += f"\n  {link} (author: user {message.author.id})"
     return "\n".join([title, header, "", *lines])

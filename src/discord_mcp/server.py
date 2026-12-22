@@ -2,9 +2,10 @@
 
 import logging
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import tzinfo
+from functools import partial
 from importlib.metadata import version
 from typing import Annotated
 
@@ -31,7 +32,7 @@ from .formatting import (
     wrap_untrusted,
 )
 from .keychain import KeychainError
-from .models import ContentKind, Conversation, SearchResult, ThreadList
+from .models import AllDirectChannels, ContentKind, Conversation, SearchResult, ThreadList
 from .times import BoundError, parse_bound
 
 INSTRUCTIONS = """\
@@ -46,8 +47,8 @@ which part was read.
 
 To see who mentioned the owner lately, call recent_mentions. It covers the past week only.
 
-To find something that was said, call search_messages on a DM, channel or server, then
-get_message_context with the channel ID and message ID of a result.
+To find something that was said, call search_messages on a DM, channel, server or every DM
+at once, then get_message_context with the channel ID and message ID of a result.
 """
 
 READ_ONLY = ToolAnnotations(
@@ -231,6 +232,7 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
         query: Annotated[str | None, Field(pattern=r"\S", max_length=1024)] = None,
         channel_id: ChannelId | None = None,
         server_id: ServerId | None = None,
+        all_dms: Annotated[bool, Field(description="Search every DM and group DM")] = False,
         author_id: AuthorId = None,
         has: Annotated[
             ContentKind | None, Field(description="Only messages with this kind of content")
@@ -247,20 +249,23 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
         """Search by text, author, date, kind of content, mentioned user, pin or file extension.
 
         The query can be left out when there is at least one filter. Every filter must match.
-        Give exactly one of channel_id (a DM, server channel or thread) and server_id (every
-        readable channel of a server). Returns the newest matches, oldest first, with links.
+        Give exactly one of channel_id (a DM, server channel or thread), server_id (every
+        readable channel of a server) and all_dms=true (every DM and group DM). Returns the
+        newest matches, oldest first, with links.
         """
         with _tool_call("search_messages") as call:
             start = parse_bound(after, zone) if after else None
             end = parse_bound(before, zone) if before else None
-            if channel_id is not None and server_id is None:
-                search, place = client.search_messages, channel_id
-            elif server_id is not None and channel_id is None:
-                search, place = client.search_server, server_id
+            if (channel_id is not None) + (server_id is not None) + all_dms != 1:
+                raise ToolError("Give exactly one of channel_id, server_id and all_dms=true.")
+            search: Callable[..., Awaitable[SearchResult]]
+            if channel_id is not None:
+                search = partial(client.search_messages, channel_id)
+            elif server_id is not None:
+                search = partial(client.search_server, server_id)
             else:
-                raise ToolError("Give exactly one of channel_id and server_id.")
+                search = client.search_dms
             result = await search(
-                place,
                 query,
                 author_id=author_id,
                 after=start,
@@ -374,6 +379,12 @@ def _search_status(result: SearchResult, searched: str, zone: tzinfo) -> list[st
     lines.append(f"Searched: {searched}")
     if result.total is not None:
         lines.append(f"Method: Discord search, which reported {result.total} matches in total.")
+        if isinstance(result.page.channel, AllDirectChannels):
+            lines.append(
+                "Searched every DM and group DM. The total can include messages that are not "
+                "shown, from DMs hidden by the config or that could not be identified. "
+                "Discord leaves out messages from users the owner has blocked."
+            )
         if count:
             lines.append(
                 "Discord search leaves reactions out. Use get_message_context to see them."

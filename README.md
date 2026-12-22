@@ -77,7 +77,7 @@ Start a new session, where `/mcp` shows whether it is connected. To remove it, r
 | `list_servers` | The servers you have joined |
 | `list_channels` | The channels you can read in a server, or the active threads of one channel |
 | `read_messages` | A DM, channel or thread as a chronological transcript, over a date range |
-| `search_messages` | Messages by text, author, date and other filters, with links, in one channel or a whole server |
+| `search_messages` | Messages by text, author, date and other filters, with links, in one channel, a whole server or every DM |
 | `recent_mentions` | Messages that mentioned you in the past week, in all servers or in one |
 | `get_message_context` | The messages before and after one message |
 
@@ -104,6 +104,12 @@ It uses Discord's own search. If Discord refuses it, the tool reads the history 
 up to 1000 messages or the request limit, and says how far back it looked. The same filters apply,
 but what counts for `has` is decided by this program and could differ slightly from Discord. A
 whole server is never read this way, because it would take too many requests.
+
+Choose where to search with exactly one of `channel_id`, `server_id` and `all_dms`. With
+`all_dms`, every DM and group DM is searched at once, and each result names its DM. Results from
+DMs that the config hides, or that cannot be identified, are left out, but they can still count
+towards the limit and the total that Discord reports. Discord leaves out messages from people you
+have blocked. If it refuses this search, the tool says so and does not read each DM instead.
 
 `recent_mentions` covers the past week only, because that is all Discord returns. Mentions of your
 roles and of @everyone are included unless you leave them out with `include_roles` and
@@ -166,8 +172,14 @@ Restart the server after changing the file. It refuses to start if the file has 
 - **Other servers.** By default the library asks `cordapi.dolfi.es`, run by its author, for client
   properties. That lookup is disabled in `client.py`; the library then uses `discord.com` and
   Google's Chrome version service. This overrides a library internal, so its version is pinned:
-  run the tests after changing it. Search, mentions and thread listing also call library internals, to know
-  when Discord's results are incomplete and because the library has no method for active threads.
+  run the tests after changing it. Search, mentions and thread listing also call library
+  internals, to know when Discord's results are incomplete and because the library has no method
+  for active threads.
+- **Search across every DM.** This uses `POST /users/@me/messages/search/tabs`, the only request
+  that is not a GET. It changes nothing. It is known from
+  [unofficial documentation](https://docs.discord.food/resources/message#search-user-messages-by-tab)
+  and has not been tried against Discord yet. The library's `search_user` was not used, because
+  the address it calls is not documented.
 - **Stopping.** After a rejected token, a CAPTCHA or an account verification request, no further
   requests are made until restart.
 
