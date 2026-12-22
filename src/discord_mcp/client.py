@@ -6,11 +6,12 @@ appear online because of this program.
 
 import asyncio
 import logging
+import mimetypes
 import re
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from types import TracebackType
@@ -25,6 +26,7 @@ from .limits import RequestBudget, RequestLimitReached, Throttle
 from .models import (
     Account,
     Attachment,
+    ContentKind,
     Conversation,
     DirectChannel,
     Embed,
@@ -70,6 +72,7 @@ _MAX_THREADS = 100
 _USER_MENTION = re.compile(r"<@!?([0-9]{15,20})>")
 _PLACE_MENTION = re.compile(r"<(#|@&)([0-9]{15,20})>")
 _CUSTOM_EMOJI = re.compile(r"<a?(:\w+:)[0-9]{15,20}>")
+_LINK = re.compile(r"https?://\S", re.IGNORECASE)
 
 
 class ClientError(Exception):
@@ -82,6 +85,57 @@ class RequestRejectedError(ClientError):
 
 class AccessHaltedError(ClientError):
     """Discord rejected the session. No more requests are made until restart."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Filters:
+    """What a search looks for. Every part that is given must match."""
+
+    query: str | None
+    author_id: str | None
+    has: ContentKind | None
+    mentions: str | None
+    pinned: bool | None
+    extension: str | None
+
+    def to_params(self) -> dict[str, Any]:
+        """Return the parameters of Discord's own search."""
+        params: dict[str, Any] = {}
+        if self.query is not None:
+            params["content"] = self.query
+        if self.author_id is not None:
+            params["author_id"] = [self.author_id]
+        if self.has is not None:
+            params["has"] = [self.has]
+        if self.mentions is not None:
+            params["mentions"] = [self.mentions]
+        if self.pinned is not None:
+            params["pinned"] = str(self.pinned).lower()
+        if self.extension is not None:
+            params["attachment_extension"] = [self.extension]
+        return params
+
+    def match(self, message: discord.Message) -> bool:
+        """Apply the same filters to a message read from the history."""
+        sources = _sources(message)
+        if self.author_id is not None and str(message.author.id) != self.author_id:
+            return False
+        if self.mentions is not None and self.mentions not in {
+            str(user.id) for user in message.mentions
+        }:
+            return False
+        if self.pinned is not None and message.pinned != self.pinned:
+            return False
+        if self.has is not None and not any(_has(source, self.has) for source in sources):
+            return False
+        if self.extension is not None and not any(
+            item.filename.lower().endswith(f".{self.extension}")
+            for source in sources
+            for item in source.attachments
+        ):
+            return False
+        text = _fold("\n".join(source.content for source in sources))
+        return all(word in text for word in _fold(self.query or "").split())
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,48 +310,59 @@ class DiscordClient:
     async def search_messages(
         self,
         channel_id: str,
-        query: str,
+        /,
+        query: str | None = None,
         author_id: str | None = None,
         after: datetime | int | None = None,
         before: datetime | int | None = None,
         limit: int = 25,
+        has: ContentKind | None = None,
+        mentions: str | None = None,
+        pinned: bool | None = None,
+        attachment_extension: str | None = None,
     ) -> SearchResult:
-        """Find the newest messages in one channel that contain every word of the query.
+        """Find the newest messages in one channel that match the query and every filter.
 
-        Bounds work as in read_messages. The author can be "me".
+        The query matches messages that contain all of its words. It can be left out when
+        there is a filter. Bounds work as in read_messages. The author and the mentioned
+        user can be "me".
         """
-        self._check_search(author_id, limit)
+        filters = _Filters(query, author_id, has, mentions, pinned, attachment_extension)
+        self._check_search(filters, after, before, limit)
         lower, upper = _resolve_bounds(after, before)
         budget = self._budget()
         channel = await self._channel(channel_id, budget)
-        if author_id == "me":
-            author_id = (await self._ensure_login(budget)).id
+        filters = _normalized(filters, await self._ensure_login(budget))
         try:
-            return await self._search(channel, query, author_id, lower, upper, limit, budget)
+            return await self._search(channel, filters, lower, upper, limit, budget)
         except RequestRejectedError:
             # Discord's own search is not available here, so look through the history.
-            return await self._scan(channel, query, author_id, lower, upper, limit, budget)
+            return await self._scan(channel, filters, lower, upper, limit, budget)
 
     async def search_server(
         self,
         server_id: str,
-        query: str,
+        /,
+        query: str | None = None,
         author_id: str | None = None,
         after: datetime | int | None = None,
         before: datetime | int | None = None,
         limit: int = 25,
+        has: ContentKind | None = None,
+        mentions: str | None = None,
+        pinned: bool | None = None,
+        attachment_extension: str | None = None,
     ) -> SearchResult:
         """Like search_messages, but across every readable channel of a server."""
-        self._check_search(author_id, limit)
+        filters = _Filters(query, author_id, has, mentions, pinned, attachment_extension)
+        self._check_search(filters, after, before, limit)
         self._check_server(server_id)
         lower, upper = _resolve_bounds(after, before)
         budget = self._budget()
-        account = await self._ensure_login(budget)
-        if author_id == "me":
-            author_id = account.id
+        filters = _normalized(filters, await self._ensure_login(budget))
         server = Server(server_id, None)
         try:
-            return await self._search(server, query, author_id, lower, upper, limit, budget)
+            return await self._search(server, filters, lower, upper, limit, budget)
         except RequestRejectedError as error:
             raise ClientError(
                 f"{error} The server could not be searched. Search one of its channels instead."
@@ -327,17 +392,24 @@ class DiscordClient:
 
     # Search
 
-    def _check_search(self, author_id: str | None, limit: int) -> None:
+    def _check_search(
+        self,
+        filters: _Filters,
+        after: datetime | int | None,
+        before: datetime | int | None,
+        limit: int,
+    ) -> None:
         if not 1 <= limit <= MAX_SEARCH_RESULTS:
             raise ClientError(f"The limit must be between 1 and {MAX_SEARCH_RESULTS}.")
-        if author_id in self._exclude.user_ids:
+        if not filters.to_params() and after is None and before is None:
+            raise ClientError("Give a query or at least one filter.")
+        if self._exclude.user_ids & {filters.author_id, filters.mentions}:
             raise ClientError("This user is excluded in the config.")
 
     async def _search(
         self,
         target: ReadableChannel | Server,
-        query: str,
-        author_id: str | None,
+        filters: _Filters,
         lower: int | None,
         upper: int | None,
         limit: int,
@@ -357,12 +429,8 @@ class DiscordClient:
         else:
             endpoint = partial(self._discord.http.search_guild, target.guild.id)
         while True:
-            params: dict[str, Any] = {
-                "content": query,
-                "limit": min(_SEARCH_PAGE_SIZE, limit - len(found)),
-            }
-            if author_id is not None:
-                params["author_id"] = [author_id]
+            params = filters.to_params()
+            params["limit"] = min(_SEARCH_PAGE_SIZE, limit - len(found))
             if lower is not None:
                 params["min_id"] = lower
             if cursor is not None:
@@ -480,15 +548,13 @@ class DiscordClient:
     async def _scan(
         self,
         channel: ReadableChannel,
-        query: str,
-        author_id: str | None,
+        filters: _Filters,
         lower: int | None,
         upper: int | None,
         limit: int,
         budget: RequestBudget,
     ) -> SearchResult:
         """Search by reading the history backwards, up to a fixed number of messages."""
-        words = _fold(query).split()
         found: list[discord.Message] = []
         scanned = 0
         cursor = upper
@@ -515,11 +581,7 @@ class DiscordClient:
                     break
                 scanned += 1
                 cursor = message.id
-                if author_id is not None and str(message.author.id) != author_id:
-                    continue
-                parts = [message.content, *(item.content for item in message.message_snapshots)]
-                text = _fold("\n".join(parts))
-                if all(word in text for word in words):
+                if filters.match(message):
                     found.append(message)
         return SearchResult(
             self._to_conversation(
@@ -734,7 +796,7 @@ class DiscordClient:
             names[self._discord.user.id] = self._discord.user.display_name
 
         snapshots = message.message_snapshots
-        sources: list[discord.Message | discord.MessageSnapshot] = [message, *snapshots]
+        sources = _sources(message)
         return Message(
             id=str(message.id),
             author=_to_person(message.author),
@@ -830,6 +892,41 @@ class DiscordClient:
             "Check your account in the official Discord app."
         )
         return AccessHaltedError(self._halted)
+
+
+def _normalized(filters: _Filters, account: Account) -> _Filters:
+    """Replace "me" with the owner's ID, and write the extension as Discord does."""
+    return replace(
+        filters,
+        author_id=account.id if filters.author_id == "me" else filters.author_id,
+        mentions=account.id if filters.mentions == "me" else filters.mentions,
+        extension=filters.extension.lstrip(".").lower() if filters.extension else None,
+    )
+
+
+def _sources(message: discord.Message) -> list[discord.Message | discord.MessageSnapshot]:
+    """Return the message and any others forwarded in it."""
+    return [message, *message.message_snapshots]
+
+
+def _has(source: discord.Message | discord.MessageSnapshot, kind: ContentKind) -> bool:
+    """Approximate the `has` filter of Discord's search."""
+    if kind == "link":
+        return _LINK.search(source.content) is not None
+    if kind == "embed":
+        return bool(source.embeds)
+    if kind == "sticker":
+        return bool(source.stickers)
+    if kind == "file":
+        return bool(source.attachments)
+    prefix = "audio/" if kind == "sound" else f"{kind}/"
+    if any(
+        (item.content_type or mimetypes.guess_type(item.filename)[0] or "").startswith(prefix)
+        for item in source.attachments
+    ):
+        return True
+    embed_kinds = {"image": ("image",), "video": ("video", "gifv"), "sound": ()}[kind]
+    return any(embed.type in embed_kinds for embed in source.embeds)
 
 
 def _recipients(channel: PrivateChannel) -> list[discord.User]:

@@ -214,7 +214,7 @@ class FakeDiscord:
         matches = [
             item
             for item in sorted(self.messages, key=lambda item: -int(item["id"]))
-            if params["content"].casefold() in item["content"].casefold()
+            if params.get("content", "").casefold() in item["content"].casefold()
             and item["author"]["id"] in params.get("author_id", [item["author"]["id"]])
             and int(params.get("min_id", 0)) < int(item["id"])
             and int(item["id"]) < int(params.get("max_id", 2**63))

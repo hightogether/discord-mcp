@@ -62,11 +62,15 @@ class FakeDiscordClient:
             raise self.error
         return self.conversation
 
-    async def search_messages(self, channel_id: str, query: str, **arguments: Any) -> SearchResult:
+    async def search_messages(
+        self, channel_id: str, query: str | None, **arguments: Any
+    ) -> SearchResult:
         self.arguments = arguments
         return self.result
 
-    async def search_server(self, server_id: str, query: str, **arguments: Any) -> SearchResult:
+    async def search_server(
+        self, server_id: str, query: str | None, **arguments: Any
+    ) -> SearchResult:
         self.arguments = {"server_id": server_id}
         return self.result
 
@@ -154,7 +158,7 @@ def test_search_results_have_links_and_say_how_they_were_found() -> None:
     arguments = {"channel_id": CHANNEL_ID, "query": "text", "author_id": "me"}
     _, text = call(fake, "search_messages", **arguments)
     assert "Discord search, which reported 1 matches in total" in text
-    assert "Searched: author=me, after=any, before=any (Europe/Madrid)" in text
+    assert "Searched: with the query, author=me, after=any, before=any (Europe/Madrid)" in text
     assert f"https://discord.com/channels/@me/{CHANNEL_ID}/9" in text
 
 
@@ -178,6 +182,26 @@ def test_search_needs_exactly_one_place() -> None:
         assert is_error and "exactly one" in text
     assert not call(fake, "search_messages", query="x", server_id=SERVER_ID)[0]
     assert fake.arguments == {"server_id": SERVER_ID}
+
+
+def test_search_reports_the_filters_it_used() -> None:
+    fake = FakeDiscordClient()
+    arguments = {"has": "image", "mentions": "me", "pinned": False, "attachment_extension": ".PNG"}
+    is_error, text = call(fake, "search_messages", channel_id=CHANNEL_ID, **arguments)
+    assert not is_error
+    assert (
+        "Searched: without a query, author=any, has=image, mentions=me, pinned=false, "
+        "attachment_extension=.PNG, after=any"
+    ) in text
+    assert fake.arguments.items() >= arguments.items()
+    assert "applied by this program" not in text
+
+    fake.result = SearchResult(fake.conversation, scan=HistoryScan(1, None, complete=True))
+    _, text = call(fake, "search_messages", channel_id=CHANNEL_ID, has="image")
+    assert "has=image filter was applied by this program" in text
+
+    for bad in ({"has": "poem"}, {"mentions": "alex"}, {"attachment_extension": "a b"}):
+        assert call(fake, "search_messages", channel_id=CHANNEL_ID, **bad)[0]
 
 
 def test_server_and_channel_lists() -> None:

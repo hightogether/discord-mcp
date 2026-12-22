@@ -77,14 +77,26 @@ Start a new session, where `/mcp` shows whether it is connected. To remove it, r
 | `list_servers` | The servers you have joined |
 | `list_channels` | The channels you can read in a server, or the active threads of one channel |
 | `read_messages` | A DM, channel or thread as a chronological transcript, over a date range |
-| `search_messages` | Messages by text, author and date, with links, in one channel or a whole server |
+| `search_messages` | Messages by text, author, date and other filters, with links, in one channel or a whole server |
 | `get_message_context` | The messages before and after one message |
 
 `read_messages` returns up to 500 messages per call. When more remain it says so and gives a
 `next_cursor`, which goes in `after` or `before` as the result indicates.
 
-`search_messages` uses Discord's own search. If Discord refuses it, the tool reads the history
-backwards instead, up to 1000 messages or the request limit, and says how far back it looked. A
+`search_messages` needs a query or at least one filter, and every one given must match:
+
+| Filter | Finds messages |
+|---|---|
+| `author_id` | Written by this user ID, or by `me` |
+| `has` | With a `link`, `image`, `video`, `sound`, `file`, `embed` or `sticker` |
+| `mentions` | That mention this user ID, or `me` |
+| `pinned` | That are pinned (`true`) or not (`false`) |
+| `attachment_extension` | With an attached file of this type, such as `pdf` |
+| `after`, `before` | In this date range |
+
+It uses Discord's own search. If Discord refuses it, the tool reads the history backwards instead,
+up to 1000 messages or the request limit, and says how far back it looked. The same filters apply,
+but what counts for `has` is decided by this program and could differ slightly from Discord. A
 whole server is never read this way, because it would take too many requests.
 
 Discord does not let user accounts list all the active threads of a server at once. Give

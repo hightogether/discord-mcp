@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
+
+# What a message can be searched for, besides its text.
+ContentKind = Literal["link", "image", "video", "sound", "file", "embed", "sticker"]
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,15 +1,19 @@
 """Tests for search and message context, against the simulated Discord API."""
 
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from test_reading import (
     ALEX,
     DM,
+    GENERAL,
     GROUP,
     JOSE,
     ME,
+    SERVER,
     START,
+    USERS,
     FakeDiscord,
     api,
     indexes,
@@ -49,6 +53,92 @@ def test_search_filters(api: FakeDiscord) -> None:
         )
     )
     assert indexes(result.page.messages) == [3, 5, 7]
+
+
+def attachment(name: str, content_type: str | None = None) -> dict[str, Any]:
+    return {"id": "1", "filename": name, "size": 1, "url": "u", "proxy_url": "p"} | (
+        {"content_type": content_type} if content_type else {}
+    )
+
+
+def test_filters_are_sent_to_discord(api: FakeDiscord) -> None:
+    filters: dict[str, Any] = {"has": "image", "mentions": "me", "pinned": True}
+    filters["attachment_extension"] = ".PNG"
+    expected = {"has": ["image"], "mentions": [str(ME)], "pinned": "true"} | {
+        "attachment_extension": ["png"]
+    }
+    for search in (
+        lambda client: client.search_messages(str(DM), **filters),
+        lambda client: client.search_messages(str(GENERAL), **filters),
+        lambda client: client.search_server(str(SERVER), **filters),
+    ):
+        use(search)
+        assert api.params.items() >= expected.items()
+        assert "content" not in api.params and "author_id" not in api.params
+
+    use(lambda client: client.search_messages(str(DM), pinned=False))
+    assert api.params["pinned"] == "false"
+
+
+def test_a_search_needs_a_query_or_a_filter(api: FakeDiscord) -> None:
+    for search in (
+        lambda client: client.search_messages(str(DM)),
+        lambda client: client.search_server(str(SERVER)),
+    ):
+        with pytest.raises(ClientError, match="at least one filter"):
+            use(search)
+    assert api.requests == []
+    use(lambda client: client.search_messages(str(DM), after=START))
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({"has": "link"}, [1]),
+        ({"has": "image"}, [2, 3, 8]),
+        ({"has": "video"}, [4]),
+        ({"has": "sound"}, [5]),
+        ({"has": "file"}, [2, 3, 5, 8]),
+        ({"has": "embed"}, [4]),
+        ({"has": "sticker"}, [6]),
+        ({"mentions": "me"}, [7]),
+        ({"mentions": str(ALEX)}, []),
+        ({"pinned": True}, [7]),
+        ({"pinned": False, "has": "image"}, [2, 3, 8]),
+        ({"attachment_extension": ".png"}, [2, 8]),
+        ({"attachment_extension": "png", "query": "message 2"}, [2]),
+    ],
+)
+def test_a_scan_applies_the_same_filters(
+    api: FakeDiscord, filters: dict[str, Any], expected: list[int]
+) -> None:
+    api.search_error = 403
+    forwarded = {
+        "type": 0,
+        "content": "",
+        "embeds": [],
+        "attachments": [attachment("c.png")],
+        "timestamp": START.isoformat(),
+        "edited_timestamp": None,
+    }
+    api.messages = [
+        message(0),
+        message(1, content="see HTTPS://example.com 1"),
+        message(2, attachments=[attachment("a.PNG", "image/png")]),
+        message(3, attachments=[attachment("b.jpg")]),
+        message(4, embeds=[{"type": "video"}]),
+        message(5, attachments=[attachment("voice.ogg", "audio/ogg")]),
+        message(6, sticker_items=[{"id": "9", "name": "Cat", "format_type": 1}]),
+        message(7, mentions=[USERS[ME]], pinned=True),
+        message(
+            8,
+            message_reference={"type": 1, "message_id": "77", "channel_id": "78"},
+            message_snapshots=[{"message": forwarded}],
+        ),
+    ]
+    result = use(lambda client: client.search_messages(str(DM), **filters))
+    assert result.scan is not None and result.scan.complete
+    assert indexes(result.page.messages) == expected
 
 
 def test_search_stops_when_bounds_are_inclusive(api: FakeDiscord) -> None:
@@ -144,6 +234,8 @@ def test_exclusions_apply_to_search_and_context(api: FakeDiscord) -> None:
     for action in (
         lambda client: client.search_messages(str(GROUP), "x"),
         lambda client: client.search_messages(str(DM), "x", author_id=str(JOSE)),
+        lambda client: client.search_messages(str(DM), mentions=str(JOSE)),
+        lambda client: client.search_server(str(SERVER), mentions=str(JOSE)),
         lambda client: client.get_message_context(str(GROUP), str(message_id(1))),
         lambda client: client.get_message_context(str(DM), str(message_id(2))),
     ):

@@ -30,7 +30,7 @@ from .formatting import (
     wrap_untrusted,
 )
 from .keychain import KeychainError
-from .models import Conversation, SearchResult, ThreadList
+from .models import ContentKind, Conversation, SearchResult, ThreadList
 from .times import BoundError, parse_bound
 
 INSTRUCTIONS = """\
@@ -63,6 +63,20 @@ MessageId = Annotated[
 AuthorId = Annotated[
     str | None,
     Field(pattern=r"^([0-9]{15,20}|me)$", description='User ID of the author, or "me"'),
+]
+MentionedId = Annotated[
+    str | None,
+    Field(
+        pattern=r"^([0-9]{15,20}|me)$",
+        description='User ID of someone mentioned in the message, or "me"',
+    ),
+]
+Extension = Annotated[
+    str | None,
+    Field(
+        pattern=r"^\.?[A-Za-z0-9_-]{1,20}$",
+        description="Extension of an attached file, such as pdf",
+    ),
 ]
 _BOUND = "ISO 8601 date, in the local time zone unless it has an offset; or a next_cursor value."
 After = Annotated[
@@ -210,16 +224,25 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
 
     @server.tool(annotations=READ_ONLY, structured_output=False)
     async def search_messages(
-        query: Annotated[str, Field(pattern=r"\S", max_length=1024)],
+        query: Annotated[str | None, Field(pattern=r"\S", max_length=1024)] = None,
         channel_id: ChannelId | None = None,
         server_id: ServerId | None = None,
         author_id: AuthorId = None,
+        has: Annotated[
+            ContentKind | None, Field(description="Only messages with this kind of content")
+        ] = None,
+        mentions: MentionedId = None,
+        pinned: Annotated[
+            bool | None, Field(description="Only messages that are pinned, or that are not")
+        ] = None,
+        attachment_extension: Extension = None,
         after: After = None,
         before: Before = None,
         limit: Annotated[int, Field(ge=1, le=MAX_SEARCH_RESULTS)] = 25,
     ) -> str:
-        """Search by text, and optionally by author and date.
+        """Search by text, author, date, kind of content, mentioned user, pin or file extension.
 
+        The query can be left out when there is at least one filter. Every filter must match.
         Give exactly one of channel_id (a DM, server channel or thread) and server_id (every
         readable channel of a server). Returns the newest matches, oldest first, with links.
         """
@@ -227,20 +250,45 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             start = parse_bound(after, zone) if after else None
             end = parse_bound(before, zone) if before else None
             if channel_id is not None and server_id is None:
-                result = await client.search_messages(
-                    channel_id, query, author_id=author_id, after=start, before=end, limit=limit
-                )
+                search, place = client.search_messages, channel_id
             elif server_id is not None and channel_id is None:
-                result = await client.search_server(
-                    server_id, query, author_id=author_id, after=start, before=end, limit=limit
-                )
+                search, place = client.search_server, server_id
             else:
                 raise ToolError("Give exactly one of channel_id and server_id.")
-            call.count = len(result.page.messages)
-            searched = f"author={author_id or 'any'}, {_period(after, before, zone)}"
-            status = "\n".join(
-                [*_search_status(result, searched, zone), *_page_status(result.page)]
+            result = await search(
+                place,
+                query,
+                author_id=author_id,
+                after=start,
+                before=end,
+                limit=limit,
+                has=has,
+                mentions=mentions,
+                pinned=pinned,
+                attachment_extension=attachment_extension,
             )
+            call.count = len(result.page.messages)
+            filters = {
+                "has": has,
+                "mentions": mentions,
+                "pinned": None if pinned is None else str(pinned).lower(),
+                "attachment_extension": attachment_extension,
+            }
+            searched = ", ".join(
+                [
+                    "with the query" if query else "without a query",
+                    f"author={author_id or 'any'}",
+                    *(f"{name}={value}" for name, value in filters.items() if value),
+                    _period(after, before, zone),
+                ]
+            )
+            lines = _search_status(result, searched, zone)
+            if result.scan is not None and has:
+                lines.append(
+                    f"The has={has} filter was applied by this program, from the attachments, "
+                    "embeds and text of each message. Discord's own could differ slightly."
+                )
+            status = "\n".join([*lines, *_page_status(result.page)])
             transcript = render_transcript(result.page, zone, links=True)
             return f"{status}\n{wrap_untrusted(transcript)}"
 
