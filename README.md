@@ -201,7 +201,7 @@ Start with `uv run dmcp doctor`, which checks the config, the keychain and the l
 | Claude Desktop fails to connect | Look at `~/Library/Logs/Claude/mcp-server-discord.log`. |
 | A DM is missing | Only open DMs are listed. Reopen it in Discord, and check `[exclude]` and `[allow]`. |
 | A server is missing | Check `[exclude]` and `[allow]` in the config. |
-| A channel is missing | Only channels you can read are listed. Threads appear when you give their channel. |
+| A channel is missing | Only channels you can read are listed. Threads appear when you give their channel. Channels of a type this program does not support are left out, and the result says how many. |
 | A result is partial | Continue with its `next_cursor`, narrow the dates, or raise `max_requests_per_tool_call`. |
 
 Changes to the token or the config need a server restart: start a new Claude Code session, or quit

@@ -19,6 +19,7 @@ from types import TracebackType
 from typing import Any, NoReturn, Self
 
 import discord
+from discord.channel import _guild_channel_factory
 from discord.http import Route
 from discord.utils import Headers, snowflake_time, time_snowflake
 
@@ -28,6 +29,7 @@ from .models import (
     Account,
     AllDirectChannels,
     Attachment,
+    ChannelList,
     ContentKind,
     Conversation,
     DirectChannel,
@@ -154,6 +156,7 @@ class _ServerDetails:
 
     server: Server
     channels: dict[str, ServerChannel]
+    unsupported_types: tuple[int, ...]
     roles: dict[str, str]
     expires: float
 
@@ -232,9 +235,10 @@ class DiscordClient:
         ]
         return sorted(servers, key=lambda server: _fold(server.name or ""))
 
-    async def list_channels(self, server_id: str) -> list[ServerChannel]:
+    async def list_channels(self, server_id: str) -> ChannelList:
         """Return the channels of a server that the owner can read, in Discord's order."""
-        return list((await self._server_details(server_id, self._budget())).channels.values())
+        details = await self._server_details(server_id, self._budget())
+        return ChannelList(tuple(details.channels.values()), details.unsupported_types)
 
     async def list_threads(
         self, server_id: str, channel_id: str, include_archived: bool = False
@@ -994,7 +998,20 @@ class DiscordClient:
         )
         # Discord also lists channels that the owner cannot open, so check the permissions.
         me = await self._request(budget, lambda: guild.fetch_member(int(account.id)))
-        channels = await self._request(budget, guild.fetch_channels)
+        # guild.fetch_channels fails if the library does not know the type of a single channel.
+        data: list[Any] = list(
+            await self._request(
+                budget, lambda: self._discord.http.get_all_guild_channels(int(server_id))
+            )
+        )
+        channels: list[discord.abc.GuildChannel] = []
+        unsupported_types = []
+        for item in data:
+            factory, _ = _guild_channel_factory(item["type"])
+            if factory is None:
+                unsupported_types.append(item["type"])
+            else:
+                channels.append(factory(guild=guild, state=self._discord._connection, data=item))
         server = Server(server_id, guild.name)
         categories = {
             channel.id: channel
@@ -1015,6 +1032,7 @@ class DiscordClient:
                 for channel in sorted(channels, key=order)
                 if _can_read(channel, me)
             },
+            unsupported_types=tuple(unsupported_types),
             roles={str(role.id): role.name for role in guild.roles},
             expires=time.monotonic() + _CACHE_SECONDS,
         )
@@ -1245,6 +1263,8 @@ class DiscordClient:
             )
         if isinstance(error, OSError):
             return ClientError("Could not connect to Discord. Check your network connection.")
+        if isinstance(error, discord.InvalidData):
+            return ClientError(f"Discord sent something the library does not support: {error}")
         return ClientError(f"Unexpected Discord error ({type(error).__name__}).")
 
     def _halt(self, reason: str) -> AccessHaltedError:

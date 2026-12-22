@@ -62,6 +62,15 @@ class ServerChannel:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelList:
+    """The channels of a server that the owner can read, in Discord's order."""
+
+    channels: tuple[ServerChannel, ...]
+    # Discord's number for the type of each channel left out because the library does not know it.
+    unsupported_types: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ThreadList:
     """Threads of one channel: the active ones, then the archived ones if they were asked for.
 

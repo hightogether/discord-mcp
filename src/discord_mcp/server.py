@@ -201,10 +201,17 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
                     return _thread_list(found, zone)
             else:
                 notes.append("Threads are not shown. Give a channel_id to list them.")
-            channels = await client.list_channels(server_id)
+            listed = await client.list_channels(server_id)
+            channels = listed.channels
             call.count = len(channels)
+            if listed.unsupported_types:
+                types = ", ".join(str(type) for type in sorted(set(listed.unsupported_types)))
+                notes.append(
+                    "Channels left out because their type is not supported: "
+                    f"{len(listed.unsupported_types)} (Discord type {types})."
+                )
             if not channels:
-                return "There are no readable channels in this server."
+                return "\n".join(["There are no readable channels in this server.", *notes])
             notes.insert(0, f"Readable channels: {len(channels)}.")
             return "\n".join([*notes, wrap_untrusted(render_server_channels(channels, zone))])
 

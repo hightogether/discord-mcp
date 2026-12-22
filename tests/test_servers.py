@@ -18,6 +18,7 @@ from test_reading import (
     indexes,
     message,
     message_id,
+    server_channel,
     thread,
     use,
 )
@@ -28,6 +29,7 @@ from discord_mcp.models import Server
 
 __all__ = ["api"]
 
+UNKNOWN = 400000000000000007
 NO_SERVER = Exclusions(server_ids=frozenset({str(SERVER)}))
 
 
@@ -37,14 +39,36 @@ def test_list_servers(api: FakeDiscord) -> None:
 
 
 def test_only_readable_channels_are_listed_in_order(api: FakeDiscord) -> None:
-    channels = use(lambda client: client.list_channels(str(SERVER)))
+    listed = use(lambda client: client.list_channels(str(SERVER)))
     # "secret" is hidden, "Lounge" needs the connect permission, and "Main" is a category.
-    assert [(c.name, c.kind, c.category) for c in channels] == [
+    assert [(c.name, c.kind, c.category) for c in listed.channels] == [
         ("staff", "text", None),
         ("help", "forum", "Main"),
         ("general", "text", "Main"),
     ]
+    assert listed.unsupported_types == ()
     assert len(api.requests) == 4
+
+
+def test_a_channel_of_an_unknown_type_does_not_hide_the_others(api: FakeDiscord) -> None:
+    expected = use(lambda client: client.list_channels(str(SERVER))).channels
+    api.requests.clear()
+    unknown = server_channel(UNKNOWN, "mystery", type=99, parent_id=str(CATEGORY))
+    api.server_channels.insert(2, unknown)
+    listed = use(lambda client: client.list_channels(str(SERVER)))
+    assert listed.channels == expected and listed.unsupported_types == (99,)
+    assert len(api.requests) == 4
+
+    api.messages = [message(1, channel_id=str(GENERAL)), message(2, channel_id=str(UNKNOWN))]
+    result = use(lambda client: client.search_server(str(SERVER), "message"))
+    assert result.page.channel == Server(str(SERVER), "Club")
+    assert [m.channel.name for m in result.page.messages if m.channel] == ["general", None]
+
+
+def test_the_type_of_an_unsupported_channel_is_reported(api: FakeDiscord) -> None:
+    api.server_channels.append(server_channel(UNKNOWN, "mystery", type=99))
+    with pytest.raises(ClientError, match="Unknown channel type 99"):
+        use(lambda client: client.read_messages(str(UNKNOWN)))
 
 
 def test_active_threads_are_listed_for_one_channel(api: FakeDiscord) -> None:

@@ -13,6 +13,7 @@ from mcp import Client
 from discord_mcp.client import ClientError, RequestRejectedError
 from discord_mcp.models import (
     AllDirectChannels,
+    ChannelList,
     Conversation,
     DirectChannel,
     HistoryScan,
@@ -42,6 +43,7 @@ class FakeDiscordClient:
         self.channels = [CHANNEL, CHANNEL]
         self.conversation = Conversation(CHANNEL, (MESSAGE,), forward=True)
         self.result = SearchResult(self.conversation, total=1)
+        self.server_channels = ChannelList((GENERAL,))
         self.thread_error: Exception | None = None
         self.error: Exception | None = None
         self.arguments: dict[str, Any] = {}
@@ -87,8 +89,8 @@ class FakeDiscordClient:
     async def list_servers(self) -> list[Server]:
         return [SERVER]
 
-    async def list_channels(self, server_id: str) -> list[ServerChannel]:
-        return [GENERAL]
+    async def list_channels(self, server_id: str) -> ChannelList:
+        return self.server_channels
 
     async def list_threads(
         self, server_id: str, channel_id: str, include_archived: bool
@@ -283,6 +285,20 @@ def test_server_and_channel_lists() -> None:
     is_error, text = call(fake, "list_channels", server_id=SERVER_ID, channel_id=GENERAL.id)
     assert not is_error
     assert "threads could not be listed: Discord denied access" in text and "#general" in text
+
+
+def test_channels_of_unsupported_types_are_reported() -> None:
+    fake = FakeDiscordClient()
+    assert "not supported" not in call(fake, "list_channels", server_id=SERVER_ID)[1]
+
+    fake.server_channels = ChannelList((GENERAL,), (99, 98, 99))
+    _, text = call(fake, "list_channels", server_id=SERVER_ID)
+    assert "Readable channels: 1." in text and "#general" in text
+    assert "type is not supported: 3 (Discord type 98, 99)." in text
+
+    fake.server_channels = ChannelList((), (99,))
+    _, text = call(fake, "list_channels", server_id=SERVER_ID)
+    assert "no readable channels" in text and "not supported: 1 (Discord type 99)." in text
 
 
 def test_archived_threads_are_marked() -> None:
