@@ -9,7 +9,7 @@ A local, read-only MCP server for your own Discord messages.
 
 ## Status
 
-Early development. DMs and group DMs can be listed, found and read. Search and servers are not
+Early development. DMs and group DMs can be listed, found, read and searched. Servers are not
 available yet.
 
 ## Setup
@@ -37,16 +37,22 @@ Your token gives full access to your account. Never share it or pass it as an ar
 claude mcp add discord -- uv --directory /path/to/discord-mcp run dmcp serve
 ```
 
-Then ask, for example, "summarize my DM with Alex from the last week".
+Then ask, for example, "summarize my DM with Alex from the last week" or "find when Alex sent me
+the hotel address".
 
 | Tool | Purpose |
 |---|---|
 | `list_dms` | Open DMs and group DMs, most recent first |
 | `find_dm` | Open DMs matching a username, display name or group name |
 | `read_messages` | A DM as a chronological transcript, over a date range |
+| `search_messages` | Messages in a DM by text, author and date, with links |
+| `get_message_context` | The messages before and after one message |
 
 `read_messages` returns up to 500 messages per call. When more remain it says so and gives a
 `next_cursor`, which goes in `after` or `before` as the result indicates.
+
+`search_messages` uses Discord's own search. If Discord refuses it, the tool reads the history
+backwards instead, up to 1000 messages or the request limit, and says how far back it looked.
 
 ## Privacy
 
@@ -88,7 +94,8 @@ Restart the server after changing the file. It refuses to start if the file has 
 - **Other servers.** By default the library asks `cordapi.dolfi.es`, run by its author, for client
   properties. That lookup is disabled in `client.py`; the library then uses `discord.com` and
   Google's Chrome version service. This overrides a library internal, so its version is pinned:
-  run the tests after changing it.
+  run the tests after changing it. Search also calls a library internal, to know when Discord's
+  results are incomplete.
 - **Stopping.** After a rejected token, a CAPTCHA or an account verification request, no further
   requests are made until restart.
 
