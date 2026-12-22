@@ -18,6 +18,7 @@ from test_reading import (
     indexes,
     message,
     message_id,
+    server_channel,
     use,
 )
 
@@ -27,6 +28,8 @@ from discord_mcp.formatting import render_transcript
 from discord_mcp.models import DirectChannel, Server, ServerChannel
 
 __all__ = ["api"]
+
+UNKNOWN = 400000000000000007
 
 
 def mention(index: int, channel: int, known: bool = True, **changes: Any) -> dict[str, Any]:
@@ -166,6 +169,28 @@ def test_a_refused_channel_keeps_its_id(api: FakeDiscord) -> None:
     api.refused = {SECRET}
     page = use(lambda client: client.recent_mentions())
     assert origins(page.messages) == [(None, "Club")]
+
+
+def test_unknown_channel_types_do_not_break_the_server_lookup(api: FakeDiscord) -> None:
+    api.server_channels.append(server_channel(UNKNOWN, "mystery", type=99))
+    api.mentions = [mention(1, GENERAL), mention(2, UNKNOWN)]
+    page = use(lambda client: client.recent_mentions())
+    assert origins(page.messages) == [("general", "Club"), ("mystery", "Club")]
+    assert page.partial_reason is None and len(api.requests) == 4
+
+
+def test_unknown_channel_types_do_not_stop_the_channel_lookup(api: FakeDiscord) -> None:
+    api.server_channels.append(server_channel(UNKNOWN, "mystery", type=99))
+    # The newest mention is looked up first.
+    api.mentions = [mention(1, GENERAL, False), mention(2, UNKNOWN, False)]
+    page = use(lambda client: client.recent_mentions())
+    # Without its server, the config cannot be applied to the other one.
+    assert origins(page.messages) == [("general", "Club")] and not page.has_more
+    assert "could not be identified: 1" in (page.partial_reason or "")
+
+    api.mentions = [mention(1, UNKNOWN)]
+    page = use(lambda client: client.recent_mentions())
+    assert origins(page.messages) == [(None, "Club")] and page.partial_reason is None
 
 
 def test_a_rejected_session_stops_the_lookup(api: FakeDiscord) -> None:

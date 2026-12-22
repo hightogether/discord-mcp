@@ -20,6 +20,7 @@ from typing import Any, NoReturn, Self
 
 import discord
 from discord.channel import _guild_channel_factory
+from discord.enums import try_enum
 from discord.http import Route
 from discord.utils import Headers, snowflake_time, time_snowflake
 
@@ -93,6 +94,10 @@ class ClientError(Exception):
 
 class RequestRejectedError(ClientError):
     """Discord answered with an error other than a rate limit."""
+
+
+class UnsupportedDataError(ClientError):
+    """Discord answered with something that the library cannot represent."""
 
 
 class AccessHaltedError(ClientError):
@@ -874,7 +879,7 @@ class DiscordClient:
     ) -> str | None:
         """Look up channels and server names with few requests, and return what stopped it.
 
-        A channel that Discord refuses to show is skipped.
+        A channel that Discord refuses to show, or of an unknown type, is skipped.
         """
         for details in self._servers.values():
             self._places |= {id: details.channels[id] for id in wanted if id in details.channels}
@@ -907,7 +912,7 @@ class DiscordClient:
                 fetch = partial(self._discord.fetch_channel, int(id))
                 try:
                     channel = await self._request(budget, fetch)
-                except RequestRejectedError:
+                except (RequestRejectedError, UnsupportedDataError):
                     continue
                 if isinstance(channel, discord.DMChannel | discord.GroupChannel):
                     self._places[id] = channel
@@ -1264,7 +1269,9 @@ class DiscordClient:
         if isinstance(error, OSError):
             return ClientError("Could not connect to Discord. Check your network connection.")
         if isinstance(error, discord.InvalidData):
-            return ClientError(f"Discord sent something the library does not support: {error}")
+            return UnsupportedDataError(
+                f"Discord sent something the library does not support: {error}"
+            )
         return ClientError(f"Unexpected Discord error ({type(error).__name__}).")
 
     def _halt(self, reason: str) -> AccessHaltedError:
@@ -1399,7 +1406,8 @@ def _channel_from_data(data: dict[str, Any], server: Server) -> ServerChannel:
     return ServerChannel(
         id=data["id"],
         name=data["name"],
-        kind=discord.ChannelType(data["type"]).name,
+        # Unlike ChannelType(...), this accepts types that the library does not know.
+        kind=try_enum(discord.ChannelType, data["type"]).name,
         server=server,
         last_activity=snowflake_time(int(last)) if last else None,
         archived=bool(data.get("thread_metadata", {}).get("archived")),
