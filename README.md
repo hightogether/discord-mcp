@@ -7,15 +7,18 @@ A local, read-only MCP server for your own Discord messages.
 > This program logs in with your user token. Being read-only and making few requests limits
 > exposure, but does not make it permitted. Use it at your own risk.
 
-## Status
-
-Early development. DMs, group DMs and servers can be listed, read and searched.
+It lets an MCP client such as Claude Code or Claude Desktop find, read and search your DMs and
+servers, so you can ask things like "summarize my DM with Alex from the last week". It cannot send,
+edit, delete or react to messages, or mark them as read.
 
 ## Setup
 
 Requires [uv](https://docs.astral.sh/uv/), which installs the right Python version by itself.
+Developed and tested on macOS only.
 
 ```bash
+git clone https://github.com/hightogether/discord-mcp.git
+cd discord-mcp
 uv sync
 uv run dmcp auth set
 uv run dmcp doctor
@@ -28,16 +31,44 @@ uv run dmcp doctor
 | `dmcp doctor` | Check the config, keychain and login, and print the username |
 | `dmcp serve` | Run the MCP server over stdio |
 
-Your token gives full access to your account. Never share it or pass it as an argument.
+Your token gives full access to your account. Never share it or pass it as an argument. This project
+does not extract it from Discord or from a browser.
 
-## Use with Claude Code
+## Connect a client
+
+Complete the setup first, until `dmcp doctor` prints your username. Replace `/path/to/discord-mcp`
+with the full path of this folder.
+
+### Claude Code
 
 ```bash
-claude mcp add discord -- uv --directory /path/to/discord-mcp run dmcp serve
+claude mcp add --scope user discord -- uv --directory /path/to/discord-mcp run dmcp serve
 ```
 
-Then ask, for example, "summarize my DM with Alex from the last week" or "find when Alex sent me
-the hotel address".
+`--scope user` makes it available in every project. Leave it out to use it only in the current one.
+Start a new session, where `/mcp` shows whether it is connected. To remove it, run
+`claude mcp remove discord`.
+
+### Claude Desktop
+
+1. In the Claude menu of the menu bar, open **Settings…**, then **Developer**, then **Edit Config**.
+2. Add `discord` to `mcpServers`, keeping any other server already there. For `command`, use the
+   full path that `which uv` prints, because desktop apps may not find `uv` by name.
+
+   ```json
+   {
+     "mcpServers": {
+       "discord": {
+         "command": "/opt/homebrew/bin/uv",
+         "args": ["--directory", "/path/to/discord-mcp", "run", "dmcp", "serve"]
+       }
+     }
+   }
+   ```
+
+3. Quit Claude Desktop completely and open it again.
+
+## Tools
 
 | Tool | Purpose |
 |---|---|
@@ -99,10 +130,31 @@ Restart the server after changing the file. It refuses to start if the file has 
 - **Other servers.** By default the library asks `cordapi.dolfi.es`, run by its author, for client
   properties. That lookup is disabled in `client.py`; the library then uses `discord.com` and
   Google's Chrome version service. This overrides a library internal, so its version is pinned:
-  run the tests after changing it. Search and thread listing also call library internals, to know when
-  Discord's results are incomplete and because the library has no method for active threads.
+  run the tests after changing it. Search and thread listing also call library internals, to know
+  when Discord's results are incomplete and because the library has no method for active threads.
 - **Stopping.** After a rejected token, a CAPTCHA or an account verification request, no further
   requests are made until restart.
+
+## Troubleshooting
+
+Start with `uv run dmcp doctor`, which checks the config, the keychain and the login.
+
+| Problem | What to do |
+|---|---|
+| `No token is stored` | Run `uv run dmcp auth set` in a terminal. |
+| `Discord rejected the token` | The token is wrong or no longer valid. Check your account in the official app, store the current token with `dmcp auth set`, and restart the server. |
+| `Discord asked for a CAPTCHA` or `to verify the account` | Stop using this program and check your account in the official app. Do not keep retrying. |
+| `Discord is limiting requests` | Wait before trying again. If it repeats, raise `min_seconds_between_requests`. |
+| `The system keychain could not be read` | Unlock the keychain, and allow access if the system asks for it. |
+| `Unknown setting` or `Cannot read ...config.toml` | Fix the config file. The server does not start until it is valid. |
+| The client does not show the server | Run the exact command from its configuration in a terminal. It should wait silently; stop it with Ctrl+C. Check that the paths are complete. |
+| Claude Desktop fails to connect | Look at `~/Library/Logs/Claude/mcp-server-discord.log`. |
+| A DM is missing | Only open DMs are listed. Reopen it in Discord, and check `[exclude]`. |
+| A channel is missing | Only channels you can read are listed. Threads appear when you give their channel. |
+| A result is partial | Continue with its `next_cursor`, narrow the dates, or raise `max_requests_per_tool_call`. |
+
+Changes to the token or the config need a server restart: start a new Claude Code session, or quit
+and reopen Claude Desktop.
 
 ## Development
 
