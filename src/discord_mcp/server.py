@@ -49,6 +49,9 @@ To see who mentioned the owner lately, call recent_mentions. It covers the past 
 
 To find something that was said, call search_messages on a DM, channel, server or every DM
 at once, then get_message_context with the channel ID and message ID of a result.
+
+If requests are stopped because of the token, a CAPTCHA or a verification, tell the owner and
+do not insist. Only the owner may allow them again: never run `dmcp resume` yourself.
 """
 
 READ_ONLY = ToolAnnotations(

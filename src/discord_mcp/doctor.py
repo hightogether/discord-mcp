@@ -6,6 +6,7 @@ from . import keychain
 from .client import ClientError, DiscordClient
 from .config import Config, ConfigError, config_path, load_config
 from .models import Account
+from .state import StateError, StateStore
 
 LOGIN_TIMEOUT = 60
 
@@ -35,14 +36,26 @@ def run_doctor() -> bool:
     else:
         print("Keychain: OK" if token else "Keychain: no token. Run `dmcp auth set`.")
 
-    if config is None or not token:
+    can_request = False
+    try:
+        halt = StateStore().read().halt
+    except StateError as error:
+        print(f"Requests: error. {error}")
+    else:
+        can_request = halt is None
+        print("Requests: OK, not stopped" if halt is None else f"Requests: STOPPED. {halt}")
+
+    if config is None or not token or not can_request:
         print("Login: skipped")
         return False
 
     try:
         account = asyncio.run(_login(config, token))
     except TimeoutError:
-        print(f"Login: error. Discord did not answer within {LOGIN_TIMEOUT} seconds.")
+        print(
+            f"Login: error. No answer within {LOGIN_TIMEOUT} seconds. Discord is not answering, "
+            "or another dmcp process is busy."
+        )
         return False
     except ClientError as error:
         print(f"Login: error. {error}")

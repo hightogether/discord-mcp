@@ -14,7 +14,7 @@ edit, delete or react to messages, or mark them as read.
 ## Setup
 
 Requires [uv](https://docs.astral.sh/uv/), which installs the right Python version by itself.
-Developed and tested on macOS only.
+Developed and tested on macOS only; see [Other systems](#other-systems).
 
 ```bash
 git clone https://github.com/hightogether/discord-mcp.git
@@ -28,7 +28,8 @@ uv run dmcp doctor
 |---|---|
 | `dmcp auth set` | Ask for the token with hidden input and store it in the system keychain |
 | `dmcp auth clear` | Remove the token from the keychain |
-| `dmcp doctor` | Check the config, keychain and login, and print the username |
+| `dmcp doctor` | Check the config, keychain, stop and login, and print the username |
+| `dmcp resume` | Allow requests again after a stop, once you have checked your account |
 | `dmcp serve` | Run the MCP server over stdio |
 
 Your token gives full access to your account. Never share it or pass it as an argument. This project
@@ -124,7 +125,8 @@ result says when there may be more. Discord may leave out private threads you ha
 ## Privacy
 
 - The messages you ask for are sent to your MCP client and its model provider. This program
-  stores none on disk and never logs their text.
+  stores none on disk and never logs their text. The only thing it saves is the
+  [shared state](#shared-pace-and-stop), which has no messages, names, IDs or token.
 - **Messages can contain instructions aimed at the model.** They are labeled as data, but that is
   not a guarantee. This server cannot write anything, yet an injected message could still try to
   use *other* tools available in the same client. Be careful about which ones you allow.
@@ -161,7 +163,7 @@ server_ids = []
   excluded person's DM stays hidden even if it is listed here. Mentions whose DM or server cannot
   be identified are not shown.
 - `list_dms` and `list_servers` give the IDs. Run them before adding `[allow]`.
-- Requests run one at a time. A call that reaches `max_requests_per_tool_call` returns what it
+- Requests run one at a time, among all the sessions that are open. A call that reaches `max_requests_per_tool_call` returns what it
   has, labeled as partial. Automatic retries after a rate limit or a server error are not counted.
 
 Restart the server after changing the file. It refuses to start if the file has an error.
@@ -182,8 +184,31 @@ Restart the server after changing the file. It refuses to start if the file has 
   [unofficial documentation](https://docs.discord.food/resources/message#search-user-messages-by-tab).
   The library's `search_user` was not used, because
   the address it calls is not documented.
-- **Stopping.** After a rejected token, a CAPTCHA or an account verification request, no further
-  requests are made until restart.
+
+### Shared pace and stop
+
+Every `dmcp` process of the same user, `doctor` included, takes turns: only one request runs at a
+time among all of them, with the pause of `min_seconds_between_requests` after it. If a process
+dies, the system releases its turn.
+
+After a rejected token, a CAPTCHA or an account verification request, all requests stop, in the
+sessions already open and in new ones. **Restarting does not change that.** To continue:
+
+1. Open the official Discord app and solve anything it asks for.
+2. Run `uv run dmcp resume` in a terminal and confirm. If the token was rejected, storing the current
+   one with `dmcp auth set` is enough. That does not remove a stop for any other reason.
+
+While the stop lasts, `dmcp doctor` reports it and does not contact Discord.
+
+This is kept in a `state` folder that only your user can open: `~/Library/Application
+Support/discord-mcp/state` on macOS. It has the time of the last request, and the reason and date of
+the stop. If it cannot be read or written, no requests are made and the error says why.
+
+### Other systems
+
+Windows and Linux are untested. The turn uses the file locks of each system (`flock`, or
+`msvcrt.locking` on Windows). On Windows the program cannot restrict the state folder by itself, so
+it is only as private as your user's `AppData\Local`.
 
 ## Troubleshooting
 
@@ -192,8 +217,12 @@ Start with `uv run dmcp doctor`, which checks the config, the keychain and the l
 | Problem | What to do |
 |---|---|
 | `No token is stored` | Run `uv run dmcp auth set` in a terminal. |
-| `Discord rejected the token` | The token is wrong or no longer valid. Check your account in the official app, store the current token with `dmcp auth set`, and restart the server. |
-| `Discord asked for a CAPTCHA` or `to verify the account` | Stop using this program and check your account in the official app. Do not keep retrying. |
+| `Discord rejected the token` | The token is wrong or no longer valid. Check your account in the official app, store the current token with `dmcp auth set`, and start a new session. |
+| `Discord asked for a CAPTCHA` or `to verify the account` | Stop using this program and check your account in the official app. Then run `dmcp resume`. Do not keep retrying. |
+| `All requests are stopped` | See [Shared pace and stop](#shared-pace-and-stop). Restarting does not help. |
+| `The shared state ... cannot be` read or written | Check the permissions of the folder it names and the free disk space. |
+| `The shared state ... is damaged` | Check your account in the official app, then run `dmcp resume`, which creates it again. |
+| `The stored token has changed` | That session still has the old token. Start a new one. |
 | `Discord is limiting requests` | Wait before trying again. If it repeats, raise `min_seconds_between_requests`. |
 | `The system keychain could not be read` | Unlock the keychain, and allow access if the system asks for it. |
 | `Unknown setting` or `Cannot read ...config.toml` | Fix the config file. The server does not start until it is valid. |
@@ -216,4 +245,4 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-Tests never contact Discord or touch the real keychain.
+Tests never contact Discord or touch the real keychain or shared state.

@@ -4,6 +4,7 @@ import time
 import pytest
 
 from discord_mcp.limits import RequestBudget, RequestLimitReached, Throttle
+from discord_mcp.state import StateStore
 
 
 def test_requests_run_one_at_a_time_and_spaced() -> None:
@@ -16,7 +17,7 @@ def test_requests_run_one_at_a_time_and_spaced() -> None:
             spans.append((start, time.monotonic()))
 
     async def run() -> None:
-        throttle = Throttle(0.05)
+        throttle = Throttle(0.05, StateStore())
         await asyncio.gather(*(request(throttle) for _ in range(3)))
 
     asyncio.run(run())

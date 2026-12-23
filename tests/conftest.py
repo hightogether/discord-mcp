@@ -1,4 +1,5 @@
 import socket
+from pathlib import Path
 from typing import Any, NoReturn
 
 import keyring
@@ -29,6 +30,14 @@ def memory_keyring(monkeypatch: pytest.MonkeyPatch) -> MemoryKeyring:
     backend = MemoryKeyring()
     monkeypatch.setattr(keyring.core, "_keyring_backend", backend)
     return backend
+
+
+@pytest.fixture(autouse=True)
+def state_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Keep every test away from the real shared state."""
+    folder = tmp_path / "private" / "state"
+    monkeypatch.setattr("discord_mcp.state.state_folder", lambda: folder)
+    return folder
 
 
 @pytest.fixture(autouse=True)

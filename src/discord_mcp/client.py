@@ -25,7 +25,8 @@ from discord.http import Route
 from discord.utils import Headers, snowflake_time, time_snowflake
 
 from .config import Config
-from .limits import RequestBudget, RequestLimitReached, Throttle
+from .keychain import KeychainError
+from .limits import RequestBudget, RequestLimitReached, RequestsHalted, Throttle
 from .models import (
     Account,
     AllDirectChannels,
@@ -47,6 +48,7 @@ from .models import (
     ServerChannel,
     ThreadList,
 )
+from .state import HaltReason, StateError, StateStore
 
 type PrivateChannel = discord.DMChannel | discord.GroupChannel
 type GuildChannel = (
@@ -67,6 +69,8 @@ _VERIFICATION_REQUIRED = 40002
 
 # The library waits out shorter rate limits by itself. It accepts no value below 30.
 _MAX_RATE_LIMIT_WAIT = 30.0
+
+_TOKEN_CHANGED = "The stored token has changed or was removed. Start a new session to continue."
 
 _EXCLUDED_CHANNEL = "This channel is excluded in the config."
 
@@ -101,7 +105,7 @@ class UnsupportedDataError(ClientError):
 
 
 class AccessHaltedError(ClientError):
-    """Discord rejected the session. No more requests are made until restart."""
+    """Requests are stopped, in every session, until the owner allows them again."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,10 +190,11 @@ class DiscordClient:
         self._exclude = config.exclude
         self._allow = config.allow
         self._max_requests = config.limits.max_requests_per_tool_call
-        self._throttle = Throttle(config.limits.min_seconds_between_requests)
+        self._throttle = Throttle(config.limits.min_seconds_between_requests, StateStore())
         self._login_lock = asyncio.Lock()
         self._account: Account | None = None
-        self._halted: str | None = None
+        # The token of this session, to notice when another one is stored.
+        self._token: str | None = None
         self._channels: list[PrivateChannel] = []
         self._channels_expire = 0.0
         self._servers: dict[str, _ServerDetails] = {}
@@ -947,33 +952,42 @@ class DiscordClient:
 
     async def _request[T](self, budget: RequestBudget, send: Callable[[], Awaitable[T]]) -> T:
         """Send one request. Every request to Discord goes through here."""
-        self._ensure_not_halted()
         try:
             async with self._throttle.slot(budget):
-                # Another call may have been halted while this one was waiting.
-                self._ensure_not_halted()
-                return await send()
+                if self._token is not None and self._token_source() != self._token:
+                    raise ClientError(_TOKEN_CHANGED)
+                try:
+                    return await send()
+                except (discord.DiscordException, OSError) as error:
+                    # Inside the slot, so that a stop is saved before anyone else's request.
+                    # "from None" keeps the request, which carries the token, out of tracebacks.
+                    raise self._translate(error) from None
         except RequestLimitReached:
             raise ClientError(
                 f"Stopped at the limit of {self._max_requests} requests per tool call."
             ) from None
-        except (discord.DiscordException, OSError) as error:
-            # "from None" keeps the request, which carries the token, out of tracebacks.
-            raise self._translate(error) from None
+        except RequestsHalted as error:
+            raise AccessHaltedError(str(error)) from None
+        except StateError as error:
+            raise ClientError(str(error)) from None
 
     async def _ensure_login(self, budget: RequestBudget) -> Account:
         async with self._login_lock:
             if self._account is None:
-                self._ensure_not_halted()
-                token = self._token_source()
-                if not token:
-                    raise ClientError("No token is stored. Run `dmcp auth set` in a terminal.")
-                await self._request(budget, lambda: self._discord.login(token))
+                self._token = None
+                await self._request(budget, self._login)
                 user = self._discord.user
                 if user is None:
                     raise ClientError("Discord did not return an account.")
                 self._account = Account(id=str(user.id), username=user.name)
             return self._account
+
+    async def _login(self) -> None:
+        # Read during the turn, because a new token may be stored while waiting for it.
+        self._token = self._token_source()
+        if not self._token:
+            raise ClientError("No token is stored. Run `dmcp auth set` in a terminal.")
+        await self._discord.login(self._token)
 
     async def _private_channels(self, budget: RequestBudget) -> list[PrivateChannel]:
         await self._ensure_login(budget)
@@ -1242,19 +1256,24 @@ class DiscordClient:
 
     # Errors
 
-    def _ensure_not_halted(self) -> None:
-        if self._halted is not None:
-            raise AccessHaltedError(self._halted)
+    def _token_is_current(self) -> bool:
+        try:
+            return self._token_source() == self._token
+        except KeychainError:
+            return True
 
     def _translate(self, error: Exception) -> ClientError:
         """Turn a library error into a readable one, halting when the account needs attention."""
         if isinstance(error, discord.LoginFailure) or getattr(error, "status", None) == 401:
-            return self._halt("Discord rejected the token.")
+            # A new token may have been stored during the request. It must not be blamed.
+            if not self._token_is_current():
+                return ClientError(_TOKEN_CHANGED)
+            return self._halt(HaltReason.TOKEN)
         if isinstance(error, discord.CaptchaRequired):
-            return self._halt("Discord asked for a CAPTCHA.")
+            return self._halt(HaltReason.CAPTCHA)
         if isinstance(error, discord.HTTPException):
             if error.code == _VERIFICATION_REQUIRED:
-                return self._halt("Discord asked to verify the account.")
+                return self._halt(HaltReason.VERIFICATION)
             if error.status == 429:
                 return ClientError("Discord is limiting requests (429). Try again later.")
             if error.status == 403:
@@ -1274,12 +1293,8 @@ class DiscordClient:
             )
         return ClientError(f"Unexpected Discord error ({type(error).__name__}).")
 
-    def _halt(self, reason: str) -> AccessHaltedError:
-        self._halted = (
-            f"{reason} All requests are stopped until restart. "
-            "Check your account in the official Discord app."
-        )
-        return AccessHaltedError(self._halted)
+    def _halt(self, reason: HaltReason) -> AccessHaltedError:
+        return AccessHaltedError(str(self._throttle.halt(reason)))
 
 
 def _normalized(filters: _Filters, account: Account) -> _Filters:
