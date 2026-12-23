@@ -294,6 +294,13 @@ def test_resume_needs_a_person_who_confirms(
         assert StateStore().read().halt is not None
     assert "official Discord app" in capsys.readouterr().out
 
+    def closed(prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed)
+    assert main(["resume"]) == 130
+    assert StateStore().read().halt is not None
+
     confirm(monkeypatch)
     assert main(["resume"]) == 0
     assert StateStore().read() == State(1.0)

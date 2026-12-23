@@ -131,7 +131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (keychain.KeychainError, StateError) as error:
         print(error, file=sys.stderr)
         return 1
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print("Cancelled.", file=sys.stderr)
         return 130
 
