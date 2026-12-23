@@ -13,6 +13,7 @@ from discord.utils import time_snowflake
 
 from discord_mcp.client import AccessHaltedError, ClientError, DiscordClient
 from discord_mcp.config import Allowances, Config, Exclusions, Limits
+from discord_mcp.models import EmbedField
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
 DM, GROUP = 100000000000000001, 100000000000000002
@@ -492,6 +493,9 @@ def test_reactions_edits_embeds_and_polls_need_no_extra_requests(api: FakeDiscor
                     "title": "News",
                     "description": f"by <@{ALEX}> and <@{JOSE}>",
                     "url": "https://example.com",
+                    "author": {"name": "Monitor"},
+                    "footer": {"text": "v1"},
+                    "fields": [{"name": "Owner", "value": f"<@{ALEX}>, <@{JOSE}>"}, {}],
                 }
             ],
             mentions=[USERS[ALEX]],
@@ -522,10 +526,15 @@ def test_reactions_edits_embeds_and_polls_need_no_extra_requests(api: FakeDiscor
     ]
     assert first.embeds[0].description == "by @Alex and @[excluded user]"
     assert first.embeds[0].url == "https://example.com"
+    assert (first.embeds[0].author, first.embeds[0].footer) == ("Monitor", "v1")
+    assert first.embeds[0].fields == (
+        EmbedField("Owner", "@Alex, @[excluded user]"),
+        EmbedField("", ""),
+    )
     assert unknown.poll is not None and final.poll is not None
     assert [(a.text, a.votes) for a in unknown.poll.answers] == [("🍕 Yes", None), ("No", None)]
     assert [a.votes for a in final.poll.answers] == [3, 0] and final.poll.final
-    assert notice.embeds[0].title == "Pizza?"
+    assert notice.embeds[0].title == "Pizza?" and notice.embeds[0].fields == ()
     assert notice.embeds[0].description == "winner: Yes, votes: 3 of 4"
     assert api.requests[-1].endswith("/messages") and len(api.requests) == 3
 

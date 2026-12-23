@@ -50,6 +50,9 @@ To see who mentioned the owner lately, call recent_mentions. It covers the past 
 To find something that was said, call search_messages on a DM, channel, server or every DM
 at once, then get_message_context with the channel ID and message ID of a result.
 
+Long embeds are cut, and end in "shortened". get_message_context shows them in full for the
+message it is asked about.
+
 If requests are stopped because of the token, a CAPTCHA or a verification, tell the owner and
 do not insist. Only the owner may allow them again: never run `dmcp resume` yourself.
 """
@@ -363,7 +366,10 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
         message_id: MessageId,
         around: Annotated[int, Field(ge=1, le=MAX_AROUND)] = 10,
     ) -> str:
-        """Read the messages before and after one message, which is marked with >>."""
+        """Read the messages before and after one message, which is marked with >>.
+
+        The embeds of that message are shown in full, and those of the others are shortened.
+        """
         with _tool_call("get_message_context") as call:
             context = await client.get_message_context(channel_id, message_id, around)
             call.count = len(context.messages)

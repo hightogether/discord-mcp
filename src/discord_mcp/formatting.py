@@ -22,6 +22,7 @@ from .models import (
 _REPLY_LENGTH = 80
 # For each text of an embed or poll.
 _DETAIL_LENGTH = 200
+_MAX_FIELDS = 10
 _BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
 
@@ -92,7 +93,8 @@ def render_transcript(
 ) -> str:
     """Render the messages, which must be in chronological order.
 
-    Optionally add a link and the author's ID to each one, and mark the one with the highlighted ID.
+    Optionally add a link and the author's ID to each one, and mark the one with the highlighted ID,
+    whose embeds are shown in full.
     """
     channel = conversation.channel
     if channel is None:
@@ -121,6 +123,7 @@ def render_transcript(
             moment,
             show_offset=len(offsets) > 1,
             show_server=channel is None,
+            full_embeds=message.id == highlight,
         )
         for message, moment in zip(messages, times, strict=True)
     ]
@@ -177,6 +180,7 @@ def _render_message(
     moment: datetime,
     show_offset: bool,
     show_server: bool,
+    full_embeds: bool,
 ) -> str:
     parts = []
     if message.system_event:
@@ -188,7 +192,7 @@ def _render_message(
     if message.poll:
         parts.append(_render_poll(message.poll))
     parts += [_render_attachment(item) for item in message.attachments]
-    parts += [_render_embed(item) for item in message.embeds]
+    parts += [_render_embed(item, full_embeds) for item in message.embeds]
     parts += [f"[sticker: {_one_line(name)}]" for name in message.stickers]
 
     offset = f" {_offset(moment)}" if show_offset else ""
@@ -216,13 +220,34 @@ def _render_attachment(item: Attachment) -> str:
     return f"[attachment: {_one_line(item.name)}, {kind}, {_size(item.size)}]"
 
 
-def _render_embed(item: Embed) -> str:
-    details = [_short(item.title)] if item.title else []
+def _render_embed(item: Embed, full: bool) -> str:
+    """Render an embed. Unless it is wanted in full, shorten it and say so."""
+    shortened = False
+
+    def text(value: str) -> str:
+        nonlocal shortened
+        if full:
+            return _indented(value)
+        shortened = shortened or len(_one_line(value)) > _DETAIL_LENGTH
+        return _short(value)
+
+    details = [text(item.title)] if item.title else []
     details.append(_one_line(item.kind))
     if item.url:
-        details.append(_short(item.url))
+        details.append(text(item.url))
+    if item.author:
+        details.append(f'author: "{text(item.author)}"')
     if item.description:
-        details.append(f'"{_short(item.description)}"')
+        details.append(f'"{text(item.description)}"')
+    fields = item.fields if full else item.fields[:_MAX_FIELDS]
+    details += [f'field "{text(field.name)}": "{text(field.value)}"' for field in fields]
+    if len(fields) < len(item.fields):
+        shortened = True
+        details.append(f"{len(item.fields) - len(fields)} more fields")
+    if item.footer:
+        details.append(f'footer: "{text(item.footer)}"')
+    if shortened:
+        details.append("shortened")
     return f"[embed: {', '.join(details)}]"
 
 

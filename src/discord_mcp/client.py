@@ -36,6 +36,7 @@ from .models import (
     Conversation,
     DirectChannel,
     Embed,
+    EmbedField,
     HistoryScan,
     Message,
     Person,
@@ -1216,11 +1217,18 @@ class DiscordClient:
     def _to_embed(self, embed: discord.Embed, names: dict[int, str]) -> Embed:
         if embed.type == "poll_result":
             return _to_poll_result(embed)
+
+        def text(value: str | None) -> str:
+            return self._readable(value or "", names)
+
         return Embed(
             kind=embed.type or "unknown",
             title=embed.title,
-            description=(self._readable(embed.description, names) if embed.description else None),
+            description=text(embed.description) or None,
             url=embed.url,
+            author=text(embed.author.name) or None,
+            fields=tuple(EmbedField(text(item.name), text(item.value)) for item in embed.fields),
+            footer=text(embed.footer.text) or None,
         )
 
     def _to_reply(self, message: discord.Message, names: dict[int, str]) -> Reply | None:

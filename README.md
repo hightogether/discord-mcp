@@ -86,9 +86,13 @@ Start a new session, where `/mcp` shows whether it is connected. To remove it, r
 `next_cursor`, which goes in `after` or `before` as the result indicates.
 
 Transcripts also show replies, edits, reactions, poll options and votes, attachment names, and the
-title, address and description of embeds, with long texts shortened. Nothing extra is requested or
-downloaded for this. Discord leaves reactions out of search results; `get_message_context` shows
+title, address, author, description, fields and footer of embeds. Long embeds end in `shortened`
+when something was cut; `get_message_context` shows in full those of the message you ask about.
+Nothing extra is requested or downloaded for this. Discord leaves reactions out of search results; `get_message_context` shows
 them.
+
+Messages made with Discord's new components, which some bots use instead of embeds, may appear as
+`[no readable content]`. `discord.py-self` 2.1.0 drops their text, so it cannot be shown.
 
 `search_messages` needs a query or at least one filter, and every one given must match:
 

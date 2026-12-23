@@ -94,11 +94,20 @@ class Attachment:
 
 
 @dataclass(frozen=True, slots=True)
+class EmbedField:
+    name: str
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
 class Embed:
     kind: str
     title: str | None
     description: str | None = None
     url: str | None = None
+    author: str | None = None
+    fields: tuple[EmbedField, ...] = ()
+    footer: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
