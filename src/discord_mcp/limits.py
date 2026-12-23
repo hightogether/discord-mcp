@@ -1,4 +1,4 @@
-"""Request throttling, shared by every dmcp process."""
+"""Limits on the requests, shared by every dmcp process, and on the size of the results."""
 
 import asyncio
 import logging
@@ -12,6 +12,12 @@ from .state import Halt, HaltReason, StateError, StateLock, StateStore, new_halt
 
 # How long another process may hold the turn. A request with all its retries takes less.
 _MAX_BUSY_SECONDS = 300.0
+
+# Claude Code moves a result to a file on disk above 25,000 tokens or 50,000 characters, and
+# messages should not end up there. This leaves a margin, as IDs and dates take many tokens.
+MAX_RESPONSE_LENGTH = 40_000
+# The rest is for the status lines and the label around the transcript.
+MAX_TRANSCRIPT_LENGTH = MAX_RESPONSE_LENGTH - 2_000
 
 logger = logging.getLogger(__name__)
 

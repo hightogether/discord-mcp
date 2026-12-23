@@ -85,6 +85,14 @@ Start a new session, where `/mcp` shows whether it is connected. To remove it, r
 `read_messages` returns up to 500 messages per call. When more remain it says so and gives a
 `next_cursor`, which goes in `after` or `before` as the result indicates.
 
+A result with messages has at most 40,000 characters. A longer one is cut between messages, labeled
+as partial, and continues with its `next_cursor` without gaps or repeats. `get_message_context`
+always keeps the message you ask about and leaves out the furthest ones. A single message above the
+maximum is still shown. The reason is that Claude Code
+[moves results to a file](https://code.claude.com/docs/en/mcp) on your disk above 25,000 tokens or
+50,000 characters. These tools also declare their size to Claude Code, so that texts in languages
+that take more tokens stay out of that file too.
+
 Transcripts also show replies, edits, reactions, poll options and votes, attachment names, and the
 title, address, author, description, fields and footer of embeds. Long embeds end in `shortened`
 when something was cut; `get_message_context` shows in full those of the message you ask about.
@@ -235,7 +243,7 @@ Start with `uv run dmcp doctor`, which checks the config, the keychain and the l
 | A DM is missing | Only open DMs are listed. Reopen it in Discord, and check `[exclude]` and `[allow]`. |
 | A server is missing | Check `[exclude]` and `[allow]` in the config. |
 | A channel is missing | Only channels you can read are listed. Threads appear when you give their channel. Channels of a type this program does not support are left out, and the result says how many. |
-| A result is partial | Continue with its `next_cursor`, narrow the dates, or raise `max_requests_per_tool_call`. |
+| A result is partial | The result says why. Continue with its `next_cursor`, narrow the dates, or raise `max_requests_per_tool_call`. |
 
 Changes to the token or the config need a server restart: start a new Claude Code session, or quit
 and reopen Claude Desktop.

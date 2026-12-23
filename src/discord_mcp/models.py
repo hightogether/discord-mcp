@@ -174,7 +174,13 @@ class Conversation:
     # Why reading stopped early, or None when nothing went wrong.
     partial_reason: str | None = None
     # Messages left out because the config hides their author, server or DM.
-    omitted: int = 0
+    omitted_ids: tuple[str, ...] = ()
+    # Messages left out because their server or DM is unknown, so the config cannot be applied.
+    unidentified_ids: tuple[str, ...] = ()
+
+    @property
+    def omitted(self) -> int:
+        return len(self.omitted_ids)
 
 
 @dataclass(frozen=True, slots=True)

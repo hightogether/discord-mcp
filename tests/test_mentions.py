@@ -161,7 +161,7 @@ def test_mentions_without_a_checked_server_are_never_shown(api: FakeDiscord) -> 
     api.refused = {GENERAL}
     page = use(lambda client: client.recent_mentions())
     assert indexes(page.messages) == [1] and not page.has_more
-    assert "could not be identified: 1" in (page.partial_reason or "")
+    assert len(page.unidentified_ids) == 1
 
 
 def test_a_refused_channel_keeps_its_id(api: FakeDiscord) -> None:
@@ -186,7 +186,7 @@ def test_unknown_channel_types_do_not_stop_the_channel_lookup(api: FakeDiscord) 
     page = use(lambda client: client.recent_mentions())
     # Without its server, the config cannot be applied to the other one.
     assert origins(page.messages) == [("general", "Club")] and not page.has_more
-    assert "could not be identified: 1" in (page.partial_reason or "")
+    assert len(page.unidentified_ids) == 1
 
     api.mentions = [mention(1, UNKNOWN)]
     page = use(lambda client: client.recent_mentions())

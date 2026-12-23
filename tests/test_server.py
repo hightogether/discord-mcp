@@ -151,7 +151,14 @@ def test_channel_tools() -> None:
 def test_read_messages_reports_what_is_missing() -> None:
     fake = FakeDiscordClient()
     fake.conversation = Conversation(
-        CHANNEL, (MESSAGE,), True, True, "9", partial_reason="Stopped early.", omitted=2
+        CHANNEL,
+        (MESSAGE,),
+        True,
+        True,
+        "9",
+        partial_reason="Stopped early.",
+        omitted_ids=("7", "8"),
+        unidentified_ids=("6",),
     )
     is_error, text = call(fake, "read_messages", channel_id=CHANNEL_ID, after="2026-12-20")
     status, block = text.split("The block below", 1)
@@ -160,6 +167,7 @@ def test_read_messages_reports_what_is_missing() -> None:
     assert "has_more: true" in status and "next_cursor: 9" in status
     assert "after set to next_cursor" in status
     assert "hidden by the config: 2" in status
+    assert "PARTIAL RESULT: Left out because" in status and "identified: 1." in status
     assert "private text" in block
     assert fake.arguments["after"] == datetime(2026, 12, 19, 23, tzinfo=UTC)
 

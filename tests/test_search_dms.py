@@ -154,7 +154,7 @@ def test_messages_from_an_unidentified_dm_are_never_shown(
     api.search_channels = channels
     page = use(lambda client: client.search_dms("message")).page
     assert indexes(page.messages) == [1] and page.omitted == 0
-    assert "could not be identified: 1" in (page.partial_reason or "")
+    assert len(page.unidentified_ids) == 1
     assert "hidden" not in repr(page)
 
 

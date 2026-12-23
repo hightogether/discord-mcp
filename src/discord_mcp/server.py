@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from datetime import tzinfo
 from functools import partial
 from importlib.metadata import version
@@ -28,11 +29,12 @@ from .formatting import (
     render_channels,
     render_server_channels,
     render_servers,
-    render_transcript,
     wrap_untrusted,
 )
 from .keychain import KeychainError
+from .limits import MAX_RESPONSE_LENGTH
 from .models import AllDirectChannels, ContentKind, Conversation, SearchResult, ThreadList
+from .paging import fit_page
 from .times import BoundError, parse_bound
 
 INSTRUCTIONS = """\
@@ -60,6 +62,10 @@ do not insist. Only the owner may allow them again: never run `dmcp resume` your
 READ_ONLY = ToolAnnotations(
     read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
 )
+
+# Claude Code goes by this number of characters instead of its limit of tokens, which texts in some
+# languages would reach much earlier. Twice the maximum, because it counts some characters as two.
+_SIZE_META = {"anthropic/maxResultSizeChars": 2 * MAX_RESPONSE_LENGTH}
 
 ChannelId = Annotated[
     str, Field(pattern=r"^[0-9]{15,20}$", description="Channel ID, as a string of digits")
@@ -221,7 +227,7 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
             notes.insert(0, f"Readable channels: {len(channels)}.")
             return "\n".join([*notes, wrap_untrusted(render_server_channels(channels, zone))])
 
-    @server.tool(annotations=READ_ONLY, structured_output=False)
+    @server.tool(annotations=READ_ONLY, meta=_SIZE_META, structured_output=False)
     async def read_messages(
         channel_id: ChannelId,
         after: After = None,
@@ -233,12 +239,14 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
         Without `after`, returns the most recent messages. The id on each line is the message ID.
         """
         with _tool_call("read_messages") as call:
-            conversation = await client.read_messages(
+            found = await client.read_messages(
                 channel_id,
                 after=parse_bound(after, zone) if after else None,
                 before=parse_bound(before, zone) if before else None,
                 limit=limit,
             )
+            page = fit_page(found, zone)
+            conversation = page.conversation
             call.count = len(conversation.messages)
             summary = (
                 f"Messages: {call.count}"
@@ -246,9 +254,9 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
                 else f"No messages to show for {_period(after, before, zone)}."
             )
             status = "\n".join([summary, *_page_status(conversation)])
-            return f"{status}\n{wrap_untrusted(render_transcript(conversation, zone))}"
+            return f"{status}\n{wrap_untrusted(page.transcript)}"
 
-    @server.tool(annotations=READ_ONLY, structured_output=False)
+    @server.tool(annotations=READ_ONLY, meta=_SIZE_META, structured_output=False)
     async def search_messages(
         query: Annotated[str | None, Field(pattern=r"\S", max_length=1024)] = None,
         channel_id: ChannelId | None = None,
@@ -297,6 +305,10 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
                 pinned=pinned,
                 attachment_extension=attachment_extension,
             )
+            page = fit_page(result.page, zone, links=True)
+            result = replace(result, page=page.conversation)
+            if page.cut and result.scan is not None:
+                result = replace(result, scan=replace(result.scan, complete=False))
             call.count = len(result.page.messages)
             filters = {
                 "has": has,
@@ -319,10 +331,9 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
                     "embeds and text of each message. Discord's own could differ slightly."
                 )
             status = "\n".join([*lines, *_page_status(result.page)])
-            transcript = render_transcript(result.page, zone, links=True)
-            return f"{status}\n{wrap_untrusted(transcript)}"
+            return f"{status}\n{wrap_untrusted(page.transcript)}"
 
-    @server.tool(annotations=READ_ONLY, structured_output=False)
+    @server.tool(annotations=READ_ONLY, meta=_SIZE_META, structured_output=False)
     async def recent_mentions(
         server_id: ServerId | None = None,
         include_roles: Annotated[
@@ -340,13 +351,15 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
         server, channel and link. To see only personal mentions, leave out roles and everyone.
         """
         with _tool_call("recent_mentions") as call:
-            mentions = await client.recent_mentions(
+            found = await client.recent_mentions(
                 server_id,
                 before=parse_bound(before, zone) if before else None,
                 limit=limit,
                 include_roles=include_roles,
                 include_everyone=include_everyone,
             )
+            page = fit_page(found, zone, links=True)
+            mentions = page.conversation
             call.count = len(mentions.messages)
             lines = [
                 f"Mentions shown: {call.count}" if call.count else "No mentions to show.",
@@ -357,10 +370,9 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
                 "Discord only keeps this list for the past week. Older mentions are not included.",
                 *_page_status(mentions),
             ]
-            transcript = render_transcript(mentions, zone, links=True)
-            return "\n".join([*lines, wrap_untrusted(transcript)])
+            return "\n".join([*lines, wrap_untrusted(page.transcript)])
 
-    @server.tool(annotations=READ_ONLY, structured_output=False)
+    @server.tool(annotations=READ_ONLY, meta=_SIZE_META, structured_output=False)
     async def get_message_context(
         channel_id: ChannelId,
         message_id: MessageId,
@@ -371,14 +383,17 @@ def create_server(client: DiscordClient, timezone: tzinfo | None = None) -> MCPS
         The embeds of that message are shown in full, and those of the others are shortened.
         """
         with _tool_call("get_message_context") as call:
-            context = await client.get_message_context(channel_id, message_id, around)
+            found = await client.get_message_context(channel_id, message_id, around)
+            page = fit_page(found, zone, highlight=message_id)
+            context = page.conversation
             call.count = len(context.messages)
             earlier = sum(int(message.id) < int(message_id) for message in context.messages)
             lines = [f"Messages before: {earlier}. Messages after: {call.count - earlier - 1}."]
+            if context.partial_reason:
+                lines.append(f"PARTIAL RESULT: {context.partial_reason}")
             if context.omitted:
                 lines.append(_omitted(context))
-            transcript = render_transcript(context, zone, highlight=message_id)
-            return "\n".join([*lines, wrap_untrusted(transcript)])
+            return "\n".join([*lines, wrap_untrusted(page.transcript)])
 
     return server
 
@@ -442,6 +457,11 @@ def _page_status(conversation: Conversation) -> list[str]:
     lines = []
     if conversation.partial_reason:
         lines.append(f"PARTIAL RESULT: {conversation.partial_reason}")
+    if conversation.unidentified_ids:
+        lines.append(
+            "PARTIAL RESULT: Left out because their server or DM could not be identified: "
+            f"{len(conversation.unidentified_ids)}."
+        )
     if conversation.omitted:
         lines.append(_omitted(conversation))
     lines.append(f"has_more: {str(conversation.has_more).lower()}")

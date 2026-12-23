@@ -26,7 +26,13 @@ from discord.utils import Headers, snowflake_time, time_snowflake
 
 from .config import Config
 from .keychain import KeychainError
-from .limits import RequestBudget, RequestLimitReached, RequestsHalted, Throttle
+from .limits import (
+    MAX_TRANSCRIPT_LENGTH,
+    RequestBudget,
+    RequestLimitReached,
+    RequestsHalted,
+    Throttle,
+)
 from .models import (
     Account,
     AllDirectChannels,
@@ -158,6 +164,19 @@ class _Filters:
             return False
         text = _fold("\n".join(source.content for source in sources))
         return all(word in text for word in _fold(self.query or "").split())
+
+
+@dataclass(frozen=True, slots=True)
+class _PlacedMentions:
+    """The mentions that may be shown, and what happened with the others."""
+
+    messages: list[Message]
+    omitted_ids: list[str]
+    unidentified_ids: list[str]
+    # How many were dealt with before running out of requests.
+    checked: int
+    # What went wrong, if anything.
+    problem: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +347,7 @@ class DiscordClient:
         cursor = lower if forward else upper
         found: list[discord.Message] = []
         partial_reason = None
+        stopped = False
 
         # Ask for one message more than needed, to know whether any remain.
         while len(found) <= limit:
@@ -344,8 +364,11 @@ class DiscordClient:
             if len(page) < size or len(wanted) < len(page):
                 break
             cursor = page[-1].id
+            if self._fills_a_response(found):
+                stopped = True
+                break
 
-        has_more = len(found) > limit or partial_reason is not None
+        has_more = len(found) > limit or partial_reason is not None or stopped
         found = found[:limit]
         next_cursor = found[-1].id if has_more else None
         return self._to_conversation(channel, found, forward, next_cursor, partial_reason)
@@ -489,13 +512,12 @@ class DiscordClient:
 
         has_more = len(found) > limit or bool(problems)
         found = found[:limit]
-        shown, checked, problem = await self._place_mentions(found, server_id, budget)
-        if problem:
-            problems.append(problem)
-        if checked < len(found):
-            found, has_more = found[:checked], True
-        messages = [message for message in shown if message is not None]
-        messages.sort(key=lambda message: int(message.id))
+        placed = await self._place_mentions(found, server_id, budget)
+        if placed.problem:
+            problems.append(placed.problem)
+        if placed.checked < len(found):
+            found, has_more = found[: placed.checked], True
+        messages = sorted(placed.messages, key=lambda message: int(message.id))
         server = Server(server_id, self._server_names.get(server_id)) if server_id else None
         return Conversation(
             channel=server,
@@ -504,7 +526,8 @@ class DiscordClient:
             has_more=has_more,
             next_cursor=found[-1]["id"] if has_more else None,
             partial_reason=" ".join(problems) or None,
-            omitted=len(shown) - len(messages),
+            omitted_ids=tuple(placed.omitted_ids),
+            unidentified_ids=tuple(placed.unidentified_ids),
         )
 
     async def get_message_context(
@@ -651,7 +674,7 @@ class DiscordClient:
             cursor = page[-1].id
             if returned >= matching:
                 break
-            if len(found) >= limit:
+            if len(found) >= limit or self._fills_a_response(found):
                 next_cursor = cursor
                 break
         if isinstance(target, AllDirectChannels):
@@ -711,28 +734,26 @@ class DiscordClient:
     ) -> Conversation:
         """Keep the results whose DM is known and not hidden by the config."""
         messages = []
-        omitted = unknown = 0
+        omitted, unidentified = [], []
         for message in sorted(found, key=lambda message: message.id):
             channel = message.channel
             if not isinstance(channel, discord.DMChannel | discord.GroupChannel):
-                unknown += 1
+                unidentified.append(str(message.id))
             elif self._dm_block(channel) is not None or self._is_hidden(message):
-                omitted += 1
+                omitted.append(str(message.id))
             else:
                 messages.append(
                     self._to_message(message, _recipients(channel), _to_direct_channel(channel))
                 )
-        reasons = [partial_reason] if partial_reason else []
-        if unknown:
-            reasons.append(f"Matches left out because their DM could not be identified: {unknown}.")
         return Conversation(
             channel=target,
             messages=tuple(messages),
             forward=False,
             has_more=next_cursor is not None,
             next_cursor=str(next_cursor) if next_cursor is not None else None,
-            partial_reason=" ".join(reasons) or None,
-            omitted=omitted,
+            partial_reason=partial_reason,
+            omitted_ids=tuple(omitted),
+            unidentified_ids=tuple(unidentified),
         )
 
     async def _to_server_page(
@@ -774,7 +795,7 @@ class DiscordClient:
             has_more=next_cursor is not None,
             next_cursor=str(next_cursor) if next_cursor is not None else None,
             partial_reason=partial_reason,
-            omitted=len(found) - len(allowed),
+            omitted_ids=self._hidden_ids(found),
         )
 
     async def _scan(
@@ -792,7 +813,12 @@ class DiscordClient:
         cursor = upper
         complete = False
         partial_reason = None
-        while not complete and partial_reason is None and len(found) < limit:
+        while (
+            not complete
+            and partial_reason is None
+            and len(found) < limit
+            and not self._fills_a_response(found)
+        ):
             if scanned >= _MAX_SCANNED_MESSAGES:
                 partial_reason = f"Stopped after reading {scanned} messages."
                 break
@@ -830,12 +856,8 @@ class DiscordClient:
 
     async def _place_mentions(
         self, found: list[dict[str, Any]], server_id: str | None, budget: RequestBudget
-    ) -> tuple[list[Message | None], int, str | None]:
-        """Find where each mention was written, and convert those that may be shown.
-
-        Returns the messages, with None for the hidden ones, how many mentions were dealt
-        with before running out of requests, and what went wrong, if anything.
-        """
+    ) -> _PlacedMentions:
+        """Find where each mention was written, and convert those that may be shown."""
         if time.monotonic() >= self._places_expire:
             self._server_names, self._places = {}, {}
             self._places_expire = time.monotonic() + _CACHE_SECONDS
@@ -854,12 +876,13 @@ class DiscordClient:
         ]
         problem = await self._find_places(wanted, servers, budget) if wanted else None
 
-        shown: list[Message | None] = []
-        unknown = 0
+        messages: list[Message] = []
+        omitted, unidentified = [], []
+        checked = len(found)
         for index, item in enumerate(found):
             channel_id = item["channel_id"]
             if channel_id not in wanted or item["author"]["id"] in self._exclude.user_ids:
-                shown.append(None)
+                omitted.append(item["id"])
                 continue
             place = self._places.get(channel_id)
             if place is None and (hint := servers[channel_id]):
@@ -867,18 +890,22 @@ class DiscordClient:
             if place is None:
                 # Without its server or DM, the config cannot be applied.
                 if problem is None:
-                    unknown += 1
+                    unidentified.append(item["id"])
                     continue
                 if not index:
                     raise ClientError(problem)
-                return shown, index, f"{problem} Older mentions were not looked at."
-            shown.append(self._to_mention(item, place))
-        reasons = [f"Some server or channel names are missing: {problem}"] if problem else []
-        if unknown:
-            reasons.append(
-                f"Mentions left out because their server or DM could not be identified: {unknown}."
-            )
-        return shown, len(found), " ".join(reasons) or None
+                checked = index
+                problem = f"{problem} Older mentions were not looked at."
+                break
+            message = self._to_mention(item, place)
+            if message is None:
+                omitted.append(item["id"])
+            else:
+                messages.append(message)
+        else:
+            if problem:
+                problem = f"Some server or channel names are missing: {problem}"
+        return _PlacedMentions(messages, omitted, unidentified, checked, problem)
 
     async def _find_places(
         self, wanted: list[str], servers: dict[str, str | None], budget: RequestBudget
@@ -1132,6 +1159,14 @@ class DiscordClient:
     def _is_hidden(self, message: discord.Message) -> bool:
         return str(message.author.id) in self._exclude.user_ids
 
+    def _hidden_ids(self, messages: list[discord.Message]) -> tuple[str, ...]:
+        return tuple(str(message.id) for message in messages if self._is_hidden(message))
+
+    def _fills_a_response(self, messages: list[discord.Message]) -> bool:
+        """Whether more messages would not fit, so that asking for them would be a waste."""
+        length = sum(len(message.content) for message in self._visible(messages))
+        return length >= MAX_TRANSCRIPT_LENGTH
+
     def _visible(self, messages: list[discord.Message]) -> list[discord.Message]:
         """Leave out messages from excluded users, and sort the rest by date."""
         allowed = [message for message in messages if not self._is_hidden(message)]
@@ -1159,7 +1194,7 @@ class DiscordClient:
             has_more=next_cursor is not None,
             next_cursor=str(next_cursor) if next_cursor is not None else None,
             partial_reason=partial_reason,
-            omitted=len(messages) - len(allowed),
+            omitted_ids=self._hidden_ids(messages),
         )
 
     def _describe(self, channel: ReadableChannel) -> DirectChannel | ServerChannel:

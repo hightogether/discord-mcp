@@ -133,4 +133,4 @@ def test_mentions_from_an_unidentified_place_are_not_shown(api: FakeDiscord) -> 
     allow = Allowances(frozenset({str(DM)}), frozenset({str(SERVER)}))
     page = use(lambda client: client.recent_mentions(), allow=allow)
     assert page.messages == ()
-    assert "could not be identified: 2" in (page.partial_reason or "")
+    assert len(page.unidentified_ids) == 2
